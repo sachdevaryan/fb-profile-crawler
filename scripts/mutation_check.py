@@ -347,6 +347,13 @@ MUTATIONS: tuple[MutationCase, ...] = (
         new_text="        return 0",
         test_files=("tests/test_batch_orchestration.py",),
     ),
+    MutationCase(
+        name="parse_photos_page skips pb.<id> owner fallback",
+        rel_path="crawler/parsers/graphql.py",
+        old_text='        pb_match = re.search(r"[?&]set=pb\\.(\\d+)", permalink)',
+        new_text="        pb_match = None",
+        test_files=("tests/test_sections_b2b.py",),
+    ),
 )
 
 

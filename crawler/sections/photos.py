@@ -27,16 +27,21 @@ def photos_section_url(target: ProfileTarget) -> str:
     return f"{target.canonical_url.rstrip('/')}/photos"
 
 
-def _extract_photos_from_batches(batches: list[CollectedBatch]) -> tuple[list[Photo], PageInfo]:
-    """Merge Photo items and select latest PageInfo across Photos tab batches."""
-    photos_by_id: dict[str, Photo] = {}
-    latest_pi = PageInfo()
-    for batch in batches:
-        for photo in batch.photos:
-            photos_by_id[photo.id] = photo
-        if batch.page_info.end_cursor is not None or batch.page_info.has_next_page or batch.photos:
-            latest_pi = batch.page_info
-    return list(photos_by_id.values()), latest_pi
+def _extract_photos_for_profile(profile_id: str):
+    def _extractor(batches: list[CollectedBatch]) -> tuple[list[Photo], PageInfo]:
+        """Merge Photo items, backfill profile owner_id, and select latest PageInfo."""
+        photos_by_id: dict[str, Photo] = {}
+        latest_pi = PageInfo()
+        for batch in batches:
+            for photo in batch.photos:
+                if not photo.owner_id:
+                    photo = photo.model_copy(update={"owner_id": profile_id})
+                photos_by_id[photo.id] = photo
+            if batch.page_info.end_cursor is not None or batch.page_info.has_next_page or batch.photos:
+                latest_pi = batch.page_info
+        return list(photos_by_id.values()), latest_pi
+
+    return _extractor
 
 
 async def crawl_photos(
@@ -75,7 +80,7 @@ async def crawl_photos(
         item_type="photo",
         section_url=photos_section_url(target),
         accepted_connections=PHOTOS_CONNECTIONS,
-        extract_items=_extract_photos_from_batches,
+        extract_items=_extract_photos_for_profile(profile_id),
         profile_id=profile_id,
         profile_dir=profile_dir,
         session=session,

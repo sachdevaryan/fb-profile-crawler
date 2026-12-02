@@ -619,3 +619,109 @@ def test_parse_sections_arg_and_cli_validation(tmp_path: Path) -> None:
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text("paths:\n  output_dir: out\n", encoding="utf-8")
     assert cli_main(["--config", str(cfg_path), "--sections", "unknown_sec", "--allow-fast", "--check-only"]) == 2
+
+
+def test_parse_photos_page_extracts_page_and_pb_owner_id() -> None:
+    """parse_photos_page populates owner_id from Page nodes or set=pb.<id> permalinks."""
+    from crawler.parsers.graphql import parse_photos_page
+
+    payload = [
+        {
+            "data": {
+                "node": {
+                    "pageItems": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "__typename": "Photo",
+                                    "id": "ph_pb",
+                                    "viewer_image": {"uri": "https://cdn.example.com/ph_pb.jpg"},
+                                },
+                                "url": "https://www.facebook.com/photo.php?fbid=ph_pb&set=pb.61596937344919.-2207520000&type=3",
+                            }
+                        ],
+                        "page_info": {"has_next_page": False, "end_cursor": None},
+                    }
+                }
+            }
+        }
+    ]
+    photos, _ = parse_photos_page(payload, diagnostics_dir=None)
+    assert len(photos) == 1
+    assert photos[0].owner_id == "61596937344919"
+
+
+def test_late_merged_progressive_url_triggers_video_download(tmp_path: Path) -> None:
+    """When a Video gains progressive_url via late merge, ScrollEngine downloads the .mp4 cleanly."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(cfg.paths.checkpoint_db)
+
+    def media_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith(".mp4"):
+            return httpx.Response(200, content=_MINIMAL_MP4, headers={"Content-Type": "video/mp4", "Content-Length": str(len(_MINIMAL_MP4))})
+        return httpx.Response(200, content=_MINIMAL_JPG, headers={"Content-Type": "image/jpeg", "Content-Length": str(len(_MINIMAL_JPG))})
+
+    col = _FakeCollector()
+    col.push(CollectedBatch(source="ssr", profiles=[Profile(id="prof_lm", name="Late Merge", url="https://www.facebook.com/latemerge")]))
+    page = _FakePage(col)
+    videos_pi = PageInfo(has_next_page=False, end_cursor="vc", connection_key="all_videos", json_path="all_videos.page_info")
+    page.route_scripts["/latemerge/videos"] = [
+        [
+            CollectedBatch(
+                source="graphql",
+                videos=[Video(id="v_late", is_reel=False, owner_id="prof_lm", thumbnail_url="https://cdn.example.com/v_late_t.jpg")],
+                page_info=videos_pi,
+                page_infos=[videos_pi],
+            )
+        ],
+        [
+            CollectedBatch(
+                source="graphql",
+                videos=[
+                    Video(
+                        id="v_late",
+                        is_reel=False,
+                        owner_id="prof_lm",
+                        progressive_url="https://cdn.example.com/v_late.mp4",
+                        progressive_urls=["https://cdn.example.com/v_late.mp4"],
+                        progressive_quality="HD",
+                        quality_chosen="HD",
+                    )
+                ],
+                page_info=videos_pi,
+                page_infos=[videos_pi],
+            )
+        ],
+        [],
+        [],
+    ]
+    page.reload_scripts = [
+        [[CollectedBatch(source="graphql", videos=[Video(id="v_late", is_reel=False)], page_info=videos_pi, page_infos=[videos_pi])], []],
+    ]
+    hum = _ScriptedHumanizer(cfg, col)
+    session = _FakeSession(page, col, cfg)
+
+    try:
+        code, _ = asyncio.run(
+            run_crawl(
+                ["https://www.facebook.com/latemerge"],
+                cfg,
+                sections=("videos",),
+                session=session,
+                checkpoint=store,
+                humanizer=hum,
+                media_transport=httpx.MockTransport(media_handler),
+                end_confirm_scrolls=2,
+                wait_timeout=0.01,
+                sleep_fn=_noop_sleep,
+            )
+        )
+    finally:
+        store.close()
+
+    assert code == 0
+    pdir = Path(cfg.paths.output_dir) / "prof_lm"
+    vid_rows = json.loads((pdir / "videos.json").read_text(encoding="utf-8"))
+    assert vid_rows[0]["local_path"] == "media/videos/v_late.mp4"
+    assert (pdir / "media/videos/v_late.mp4").exists()
+

@@ -1556,8 +1556,12 @@ def parse_photos_page(
     photos_by_id: dict[str, Photo] = {}
 
     default_owner_id: str | None = None
-    for node in find_nodes(objs, typename="User"):
-        if node.get("id") and ("timeline_nav_app_sections" in node or "profile_tile_sections" in node):
+    for node in iter_dicts(objs):
+        if node.get("__typename") in ("User", "Page") and node.get("id") and (
+            "timeline_nav_app_sections" in node
+            or "profile_tile_sections" in node
+            or "all_collections" in node
+        ):
             default_owner_id = _as_str(node.get("id"))
             break
 
@@ -1607,11 +1611,17 @@ def _photo_from_nodes(
 
     dims = full_obj if isinstance(full_obj, dict) else (thumb_img if isinstance(thumb_img, dict) else {})
     owner_obj = photo_node.get("owner") if isinstance(photo_node.get("owner"), dict) else {}
+    permalink = _as_str((wrapper or {}).get("url") or photo_node.get("url"))
+    owner_id = _as_str(owner_obj.get("id")) or default_owner_id
+    if not owner_id and permalink:
+        pb_match = re.search(r"[?&]set=pb\.(\d+)", permalink)
+        if pb_match:
+            owner_id = pb_match.group(1)
 
     return Photo(
         id=raw_id,
-        owner_id=_as_str(owner_obj.get("id")) or default_owner_id,
-        permalink=_as_str((wrapper or {}).get("url") or photo_node.get("url")),
+        owner_id=owner_id,
+        permalink=permalink,
         image_url=image_url,
         thumbnail_url=thumbnail_url,
         width=_as_int(dims.get("width")),

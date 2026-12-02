@@ -60,7 +60,8 @@ REELS_REQUIRED_FIELDS: tuple[str, ...] = (
     "play_count_raw",
     "owner",
 )
-VIDEOS_REQUIRED_FIELDS: tuple[str, ...] = ("media_urls", "duration", "owner")
+VIDEOS_REQUIRED_FIELDS: tuple[str, ...] = ("media_urls", "owner")
+VIDEOS_WARN_ONLY_FIELDS: frozenset[str] = frozenset({"duration"})
 PHOTOS_REQUIRED_FIELDS: tuple[str, ...] = ("media_urls", "owner")
 REELS_WARN_ONLY_FIELDS: frozenset[str] = frozenset({"reaction_count", "comment_count", "share_count"})
 
@@ -236,6 +237,19 @@ def _validate_section(
                     threshold_warnings.append(
                         f"{section}.{field} ({fill_counts[field]}/{denom} = {rate * 100:.0f}% < {threshold * 100:.0f}% — "
                         "known limitation: Facebook omits feedback chunks on some reel items; run --repair to backfill)"
+                    )
+        if section == "videos":
+            for field in FILL_FIELDS:
+                if field not in VIDEOS_WARN_ONLY_FIELDS:
+                    continue
+                denom = eligible_counts[field]
+                if denom <= 0:
+                    continue
+                rate = fill_counts[field] / denom
+                if rate < threshold:
+                    threshold_warnings.append(
+                        f"{section}.{field} ({fill_counts[field]}/{denom} = {rate * 100:.0f}% < {threshold * 100:.0f}% — "
+                        "known limitation: Facebook channel-tab video cards omit playable_duration_in_ms)"
                     )
 
     return SectionStats(

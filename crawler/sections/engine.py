@@ -454,6 +454,16 @@ class ScrollEngine:
                         logger.info("[%s:%s] Merged late fields into existing item id=%s", self.profile_id, self.section_name, item_id)
                     if is_expired_repair:
                         pending_batch_items.append(type(item).model_validate(merged_dict) if isinstance(item, BaseModel) else item)
+                    elif changed and self.on_batch_saved is not None:
+                        needs_video = bool(
+                            (merged_dict.get("progressive_url") or merged_dict.get("progressive_urls"))
+                            and not merged_dict.get("local_path")
+                        )
+                        needs_photo = bool(merged_dict.get("image_url") and not merged_dict.get("local_path"))
+                        if needs_video or needs_photo:
+                            pending_batch_items.append(
+                                type(item).model_validate(merged_dict) if isinstance(item, BaseModel) else merged_dict
+                            )
                     continue
                 if self.max_items is not None and len(seen_ids) >= self.max_items:
                     hit_cap = True

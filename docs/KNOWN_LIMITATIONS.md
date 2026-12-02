@@ -36,4 +36,11 @@ This document tracks verified platform, API, and extraction limitations observed
   - When separate `dash_video_url` and `dash_audio_url` exist and `ffmpeg` is available on `PATH`, `MediaDownloader` streams both tracks and muxes them into `{id}.mp4` (`quality_chosen = "DASH_MERGED"`).
   - Live `fbcdn.net` media downloads and `ffprobe` codec checks remain unverified until user execution in a live run.
 
+---
+
+## 5. Channel-Tab `/videos` Cards Omit Duration & Engagement Counts
+- On Facebook Page `/videos` tabs (`PagesCometChannelTabAllVideosCardImplPaginationQuery`), video card nodes expose `id`, `permalink_url`, `thumbnail_url`, `view_count`, and often omit `playable_duration_in_ms`, `progressive_url` (some items arrive via late merge or require opening the video), and engagement counts.
+- `scripts/validate_output.py` emits a `WARN` (not `FAIL`) for `videos.duration` below `90%` while still requiring `media_urls` and `owner`.
+
+
 
