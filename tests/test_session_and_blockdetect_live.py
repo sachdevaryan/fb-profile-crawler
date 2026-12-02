@@ -163,14 +163,20 @@ async def test_check_page_state_raises_crawl_blocked_on_blocks() -> None:
     assert await check_page_state(ok_page) == PageState.OK
 
     login_page = _FakePage("https://www.facebook.com/login/?next=...", "Log in to Facebook")
-    with pytest.raises(CrawlBlocked) as exc_login:
+    login_state = None
+    try:
         await check_page_state(login_page)
-    assert exc_login.value.state == PageState.LOGIN_WALL
+    except CrawlBlocked as exc_login:
+        login_state = exc_login.state
+    assert login_state == PageState.LOGIN_WALL
 
     ckpt_page = _FakePage("https://www.facebook.com/checkpoint/", "Confirm your identity")
-    with pytest.raises(CrawlBlocked) as exc_ckpt:
+    ckpt_state = None
+    try:
         await check_page_state(ckpt_page)
-    assert exc_ckpt.value.state == PageState.CHECKPOINT
+    except CrawlBlocked as exc_ckpt:
+        ckpt_state = exc_ckpt.state
+    assert ckpt_state == PageState.CHECKPOINT
 
     # Rate limit surfaced via GraphQL error payload inside ResponseCollector
     collector = ResponseCollector()
@@ -179,9 +185,12 @@ async def test_check_page_state_raises_crawl_blocked_on_blocks() -> None:
     await collector.handle_response(
         _FakeResponse("https://www.facebook.com/api/graphql/", rate_req, body=rate_body)  # type: ignore[arg-type]
     )
-    with pytest.raises(CrawlBlocked) as exc_rate:
+    rate_state = None
+    try:
         await check_page_state(ok_page, collector)
-    assert exc_rate.value.state == PageState.RATE_LIMITED
+    except CrawlBlocked as exc_rate:
+        rate_state = exc_rate.state
+    assert rate_state == PageState.RATE_LIMITED
 
 
 def test_classify_profile_availability_synthetic_strings() -> None:
@@ -199,6 +208,14 @@ def test_classify_profile_availability_synthetic_strings() -> None:
     )
     assert (
         classify_profile_availability(text="Alex Example\nNo posts available", has_header=True, item_count=0)
+        == ProfileAvailability.EMPTY
+    )
+    assert (
+        classify_profile_availability(text="Alex Example", has_header=True, item_count=0, feed_checked=False)
+        == ProfileAvailability.OK
+    )
+    assert (
+        classify_profile_availability(text="Alex Example", has_header=True, item_count=0, feed_checked=True)
         == ProfileAvailability.EMPTY
     )
 

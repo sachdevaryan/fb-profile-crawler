@@ -3,16 +3,68 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from crawler.config import LimitsConfig, PacingConfig
+from crawler.config import CooldownConfig, LimitsConfig, PacingConfig
+
+logger = logging.getLogger(__name__)
+
+COOLDOWN_FLOOR_SECONDS = 120.0
 
 NowFn = Callable[[], float]
 SleepFn = Callable[[float], Awaitable[None]]
+
+
+class CooldownFloorError(ValueError):
+    """Raised when configured inter-profile cooldown violates the safety floor without opt-in."""
+
+
+def sample_cooldown(cooldown: CooldownConfig, rng: random.Random | None = None) -> float:
+    """Sample a log-normal inter-profile cooldown clamped within [min_s, max_s]."""
+    if cooldown.max_s <= 0 or cooldown.max_s < cooldown.min_s:
+        return max(0.0, cooldown.min_s)
+    generator = rng if rng is not None else random.Random()
+    median = max(1e-3, cooldown.median_s)
+    raw = generator.lognormvariate(math.log(median), cooldown.sigma)
+    return max(cooldown.min_s, min(cooldown.max_s, raw))
+
+
+def enforce_cooldown_guard(
+    cooldown: CooldownConfig,
+    *,
+    allow_fast: bool = False,
+    mode: str = "safe",
+) -> None:
+    """Log effective cooldown range/mode and refuse min_s < 120s unless allow_fast is set."""
+    summary = (
+        f"[pacing] mode={mode} | cooldown min_s={cooldown.min_s:.1f}s "
+        f"median_s={cooldown.median_s:.1f}s max_s={cooldown.max_s:.1f}s"
+    )
+    logger.info(summary)
+    print(summary)
+
+    if cooldown.min_s < COOLDOWN_FLOOR_SECONDS:
+        if not allow_fast:
+            raise CooldownFloorError(
+                f"Refusing to start: cooldown.min_s={cooldown.min_s:.1f}s is below the "
+                f"{COOLDOWN_FLOOR_SECONDS:.0f}s safety floor. Pass --allow-fast to override."
+            )
+        warning_msg = (
+            f"[WARNING] Below-floor cooldown active (min_s={cooldown.min_s:.1f}s < "
+            f"{COOLDOWN_FLOOR_SECONDS:.0f}s) because fast override was explicitly enabled."
+        )
+        logger.warning(warning_msg)
+        print(warning_msg, file=sys.stderr)
+    elif allow_fast:
+        warning_msg = "[WARNING] --allow-fast enabled; cooldown safety floor guard is bypassed."
+        logger.warning(warning_msg)
+        print(warning_msg, file=sys.stderr)
 
 
 class RateLimitBudgetExceeded(RuntimeError):

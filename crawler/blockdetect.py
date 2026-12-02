@@ -223,6 +223,7 @@ def classify_profile_availability(
     text: str = "",
     has_header: bool = False,
     item_count: int = 0,
+    feed_checked: bool = False,
 ) -> ProfileAvailability:
     """Classify a non-blocked profile as OK, PRIVATE, UNAVAILABLE, or EMPTY."""
     text_l = text.lower()
@@ -232,7 +233,7 @@ def classify_profile_availability(
         return ProfileAvailability.PRIVATE
     if any(marker in text_l for marker in _EMPTY_TEXT_MARKERS):
         return ProfileAvailability.EMPTY
-    if has_header and item_count == 0:
+    if feed_checked and has_header and item_count == 0:
         return ProfileAvailability.EMPTY
     return ProfileAvailability.OK
 

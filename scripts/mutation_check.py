@@ -121,12 +121,19 @@ MUTATIONS: tuple[MutationCase, ...] = (
         ),
         test_files=("tests/test_session_and_blockdetect_live.py",),
     ),
+    MutationCase(
+        name="enforce_cooldown_guard skips floor check",
+        rel_path="crawler/humanize.py",
+        old_text="if cooldown.min_s < COOLDOWN_FLOOR_SECONDS:\n        if not allow_fast:",
+        new_text="if False and cooldown.min_s < COOLDOWN_FLOOR_SECONDS:\n        if not allow_fast:",
+        test_files=("tests/test_cooldown_guard.py",),
+    ),
 )
 
 
 def _copy_repo_for_mutation(dest: Path) -> None:
-    """Copy source, tests, and pytest config into an isolated temp directory."""
-    for folder in ("crawler", "tests"):
+    """Copy source, scripts, tests, and pytest config into an isolated temp directory."""
+    for folder in ("crawler", "scripts", "tests"):
         shutil.copytree(
             REPO_ROOT / folder,
             dest / folder,
@@ -139,7 +146,7 @@ def _copy_repo_for_mutation(dest: Path) -> None:
 
 
 def _run_mutation(case: MutationCase) -> tuple[str, int, str]:
-    """Apply case in a fresh temp copy and return (status, exit_code, detail)."""
+    """Apply case in a fresh temp copy and count only AssertionError failures as killed."""
     with tempfile.TemporaryDirectory(prefix="fb_mut_") as tmp_dir:
         work_dir = Path(tmp_dir)
         _copy_repo_for_mutation(work_dir)
@@ -151,11 +158,14 @@ def _run_mutation(case: MutationCase) -> tuple[str, int, str]:
         mutated = content.replace(case.old_text, case.new_text, 1)
         target_file.write_text(mutated, encoding="utf-8")
 
-        cmd = [sys.executable, "-m", "pytest", "-x", "-q", *case.test_files]
+        cmd = [sys.executable, "-m", "pytest", "-x", "-q", "--assert=plain", "--tb=short", *case.test_files]
         proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True)
-        if proc.returncode != 0:
-            summary_line = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-1]
+        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        summary_line = combined.splitlines()[-1] if combined else ""
+        if proc.returncode == 1 and "AssertionError" in combined:
             return "killed", proc.returncode, summary_line
+        if proc.returncode != 0:
+            return "error", proc.returncode, f"Non-AssertionError failure: {summary_line}"
         return "survived", 0, "Tests unexpectedly passed"
 
 

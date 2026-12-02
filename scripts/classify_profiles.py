@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import logging
-import math
 import random
 import re
 import sys
@@ -25,8 +24,13 @@ from crawler.blockdetect import (  # noqa: E402
     classify_profile_availability,
 )
 from crawler.checkpoint import CheckpointStore  # noqa: E402
-from crawler.config import load_config  # noqa: E402
-from crawler.humanize import Humanizer  # noqa: E402
+from crawler.config import CooldownConfig, load_config  # noqa: E402
+from crawler.humanize import (  # noqa: E402
+    CooldownFloorError,
+    Humanizer,
+    enforce_cooldown_guard,
+    sample_cooldown,
+)
 from crawler.models import Profile  # noqa: E402
 from crawler.parsers.graphql import _merge_models  # noqa: E402
 from crawler.resolver import ProfileTarget, resolve  # noqa: E402
@@ -35,19 +39,7 @@ from crawler.session import CollectedBatch, open_session  # noqa: E402
 logger = logging.getLogger(__name__)
 _SAFE_DIR_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-
-def sample_cooldown_seconds(
-    min_sec: float = 180.0,
-    max_sec: float = 360.0,
-    rng: random.Random | None = None,
-) -> float:
-    """Sample a clamped log-normal inter-profile cooldown duration in seconds."""
-    if max_sec <= 0 or max_sec < min_sec:
-        return max(0.0, min_sec)
-    generator = rng or random.Random()
-    median = math.sqrt(max(1.0, min_sec) * max(1.0, max_sec))
-    raw = generator.lognormvariate(math.log(median), 0.25)
-    return max(min_sec, min(max_sec, raw))
+FAST_SCOUT_COOLDOWN = CooldownConfig(min_s=10.0, median_s=12.5, max_s=15.0, sigma=0.18)
 
 
 def _profile_dir_key(target: ProfileTarget, profile: Profile | None) -> str:
@@ -62,7 +54,7 @@ def _merge_batches(batches: list[CollectedBatch]) -> tuple[Profile | None, str, 
     item_count = 0
 
     for batch in batches:
-        item_count += len(batch.posts) + len(batch.videos) + len(batch.photos) + len(batch.about)
+        item_count += len(batch.posts) + len(batch.videos) + len(batch.photos)
         if batch.profiles:
             sources.add(batch.source)
             for prof in batch.profiles:
@@ -96,8 +88,7 @@ async def classify_urls_with_session(
     store: CheckpointStore,
     output_dir: Path,
     humanizer: Humanizer,
-    cooldown_min: float = 180.0,
-    cooldown_max: float = 360.0,
+    cooldown: CooldownConfig,
     sleep_fn: Any = asyncio.sleep,
     rng: random.Random | None = None,
 ) -> list[dict[str, Any]]:
@@ -114,6 +105,12 @@ async def classify_urls_with_session(
         batches = await session.collector.wait_for_new(timeout=5.0)
         await humanizer.dwell()
         batches.extend(session.collector.drain())
+
+        _, _, initial_items = _merge_batches(batches)
+        if initial_items == 0:
+            await humanizer.human_scroll(session.page)
+            batches.extend(await session.collector.wait_for_new(timeout=4.0))
+            batches.extend(session.collector.drain())
 
         try:
             page_state = await check_page_state(session.page, session.collector)
@@ -135,6 +132,7 @@ async def classify_urls_with_session(
             text=visible_text,
             has_header=profile is not None,
             item_count=item_count,
+            feed_checked=True,
         )
 
         profile_key = _profile_dir_key(target, profile)
@@ -160,7 +158,11 @@ async def classify_urls_with_session(
             "availability": availability.value,
             "header_fields_found": _populated_header_fields(profile),
             "source": source_label,
-            "screenshot_path": str(screenshot_path.relative_to(output_dir.parent) if output_dir.parent in screenshot_path.parents else screenshot_path),
+            "screenshot_path": str(
+                screenshot_path.relative_to(output_dir.parent)
+                if output_dir.parent in screenshot_path.parents
+                else screenshot_path
+            ),
         }
         results.append(record)
         classification_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -169,8 +171,8 @@ async def classify_urls_with_session(
             f"| availability={availability.value} | source={source_label} | name={record['name']}"
         )
 
-        if idx < len(urls) - 1 and cooldown_max > 0:
-            wait_s = sample_cooldown_seconds(cooldown_min, cooldown_max, rng=rng)
+        if idx < len(urls) - 1 and cooldown.max_s > 0:
+            wait_s = sample_cooldown(cooldown, rng=rng)
             print(f"Cooldown before next profile: {wait_s:.1f}s")
             await sleep_fn(wait_s)
 
@@ -188,8 +190,31 @@ def _load_urls(urls_file: Path) -> list[str]:
     ]
 
 
+def resolve_effective_cooldown(
+    config_cooldown: CooldownConfig,
+    *,
+    fast: bool = False,
+    allow_fast: bool = False,
+) -> CooldownConfig:
+    """Select and validate the active cooldown config against the 120s safety floor."""
+    effective = FAST_SCOUT_COOLDOWN if fast else config_cooldown
+    mode = "fast" if fast else "safe"
+    enforce_cooldown_guard(effective, allow_fast=(fast or allow_fast), mode=mode)
+    return effective
+
+
 async def _async_main(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
+    try:
+        effective_cooldown = resolve_effective_cooldown(
+            cfg.pacing.cooldown,
+            fast=args.fast,
+            allow_fast=args.allow_fast,
+        )
+    except CooldownFloorError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
     urls = _load_urls(args.urls_file)
     output_dir = Path(args.output_dir or cfg.paths.output_dir)
     db_path = Path(args.checkpoint_db or cfg.paths.checkpoint_db)
@@ -205,8 +230,7 @@ async def _async_main(args: argparse.Namespace) -> int:
                     store=store,
                     output_dir=output_dir,
                     humanizer=humanizer,
-                    cooldown_min=args.cooldown_min,
-                    cooldown_max=args.cooldown_max,
+                    cooldown=effective_cooldown,
                     rng=rng,
                 )
             except CrawlBlocked as exc:
@@ -216,13 +240,21 @@ async def _async_main(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Classify target Facebook profiles without scrolling.")
+    parser = argparse.ArgumentParser(description="Classify target Facebook profiles.")
     parser.add_argument("--urls-file", type=Path, default=Path("urls.txt"), help="File with one URL per line")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"), help="Path to config.yaml")
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory (defaults to config)")
     parser.add_argument("--checkpoint-db", type=Path, default=None, help="SQLite checkpoint path")
-    parser.add_argument("--cooldown-min", type=float, default=180.0, help="Min seconds between profiles (default 180)")
-    parser.add_argument("--cooldown-max", type=float, default=360.0, help="Max seconds between profiles (default 360)")
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Opt into short ~10-15s inter-profile cooldowns for scout classification only.",
+    )
+    parser.add_argument(
+        "--allow-fast",
+        action="store_true",
+        help="Allow config.yaml cooldown.min_s < 120s without failing the startup guard.",
+    )
     parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for pacing/cooldown")
     args = parser.parse_args(argv)
 
@@ -235,4 +267,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

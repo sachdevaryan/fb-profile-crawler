@@ -20,13 +20,29 @@ class BrowserConfig(BaseModel):
     navigation_timeout_ms: int = Field(default=30000, ge=1000)
 
 
+class CooldownConfig(BaseModel):
+    """Inter-profile cooldown distribution in seconds."""
+
+    min_s: float = Field(default=180.0, ge=0)
+    median_s: float = Field(default=240.0, gt=0)
+    max_s: float = Field(default=360.0, gt=0)
+    sigma: float = Field(default=0.20, ge=0)
+
+
+class ScrollDelayConfig(BaseModel):
+    """Log-normal dwell delay parameters after scroll actions in seconds."""
+
+    min_s: float = Field(default=0.8, gt=0)
+    median_s: float = Field(default=2.2, gt=0)
+    max_s: float = Field(default=12.0, gt=0)
+    sigma: float = Field(default=0.45, ge=0)
+
+
 class PacingConfig(BaseModel):
     """Human-like timing and scrolling distribution parameters."""
 
-    dwell_median_seconds: float = Field(default=2.2, gt=0)
-    dwell_sigma: float = Field(default=0.45, ge=0)
-    dwell_min_seconds: float = Field(default=0.8, gt=0)
-    dwell_max_seconds: float = Field(default=12.0, gt=0)
+    cooldown: CooldownConfig = Field(default_factory=CooldownConfig)
+    scroll_delay: ScrollDelayConfig = Field(default_factory=ScrollDelayConfig)
     scroll_min_px: int = Field(default=420, gt=0)
     scroll_max_px: int = Field(default=980, gt=0)
     back_scroll_probability: float = Field(default=0.14, ge=0.0, le=1.0)
@@ -35,12 +51,28 @@ class PacingConfig(BaseModel):
     section_pause_min_seconds: float = Field(default=2.0, ge=0)
     section_pause_max_seconds: float = Field(default=5.0, ge=0)
 
+    @property
+    def dwell_min_seconds(self) -> float:
+        return self.scroll_delay.min_s
+
+    @property
+    def dwell_median_seconds(self) -> float:
+        return self.scroll_delay.median_s
+
+    @property
+    def dwell_max_seconds(self) -> float:
+        return self.scroll_delay.max_s
+
+    @property
+    def dwell_sigma(self) -> float:
+        return self.scroll_delay.sigma
+
 
 class LimitsConfig(BaseModel):
     """Rate-limiting and safety budget settings."""
 
     max_actions_per_minute: int = Field(default=18, ge=1)
-    per_profile_cooldown_seconds: float = Field(default=45.0, ge=0)
+    per_profile_cooldown_seconds: float = Field(default=180.0, ge=0)
     daily_action_budget: int = Field(default=2500, ge=1)
     max_scrolls_per_section: int = Field(default=400, ge=1)
     media_concurrency: int = Field(default=3, ge=1)

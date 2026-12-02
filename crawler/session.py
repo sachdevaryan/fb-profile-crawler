@@ -213,13 +213,23 @@ class ResponseCollector:
         del html
 
         profiles, page_info = parse_header(blobs, diagnostics_dir=None)
+        about, _ = parse_about(blobs, diagnostics_dir=None)
+        posts, post_pi = parse_posts_page(blobs, diagnostics_dir=None)
+        videos, video_pi = parse_reels_page(blobs, diagnostics_dir=None)
+        photos, photo_pi = parse_photos_page(blobs, diagnostics_dir=None)
         owner_ref = parse_video_owner(blobs)
+
+        best_pi = next((pi for pi in (post_pi, video_pi, photo_pi, page_info) if pi.end_cursor or pi.has_next_page), page_info)
         batch = CollectedBatch(
             source="ssr",
             url=url,
             profiles=profiles,
+            about=about,
+            posts=posts,
+            videos=videos,
+            photos=photos,
             owner_ref=owner_ref,
-            page_info=page_info,
+            page_info=best_pi,
         )
         self.responses_seen += 1
         self._record_new_ids(batch)
