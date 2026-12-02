@@ -8,6 +8,7 @@ from typing import Any
 
 from crawler.checkpoint import CheckpointStore
 from crawler.config import CrawlerConfig
+from crawler.downloader import MediaDownloader, download_videos_media
 from crawler.humanize import Humanizer
 from crawler.models import PageInfo, Video
 from crawler.resolver import ProfileTarget, UrlKind
@@ -53,11 +54,28 @@ async def crawl_reels(
     end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
+    downloader: MediaDownloader | None = None,
+    force_media_retry: bool = False,
+    repair_media_ids: set[str] | None = None,
 ) -> SectionResult:
     """Navigate to the profile Reels tab and crawl reels incrementally via ScrollEngine."""
     confirm_scrolls = config.limits.end_confirm_scrolls if end_confirm_scrolls is None else end_confirm_scrolls
     section_url = reels_section_url(target)
     writer = JsonlSectionWriter(profile_dir / "reels.jsonl", profile_dir / "reels.json")
+
+    async def _download_batch(batch_items: list[Any]) -> list[Any]:
+        if downloader is None:
+            return []
+        return await download_videos_media(
+            batch_items,
+            profile_id=profile_id,
+            profile_dir=profile_dir,
+            section_name="reels",
+            downloader=downloader,
+            force_retry=force_media_retry,
+        )
+
+    batch_hook = _download_batch if downloader is not None else None
 
     try:
         resume_state = checkpoint.get_resume_state(profile_id, "reels")
@@ -81,6 +99,8 @@ async def crawl_reels(
                 accepted_connections=REELS_CONNECTIONS,
                 on_new_item=writer.append,
                 on_merge_item=writer.merge_item,
+                on_batch_saved=batch_hook,
+                repair_media_ids=repair_media_ids,
                 resume=True,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
@@ -115,6 +135,8 @@ async def crawl_reels(
             accepted_connections=REELS_CONNECTIONS,
             on_new_item=writer.append,
             on_merge_item=writer.merge_item,
+            on_batch_saved=batch_hook,
+            repair_media_ids=repair_media_ids,
             resume=resume,
             wait_timeout=wait_timeout,
             sleep_fn=sleep_fn,

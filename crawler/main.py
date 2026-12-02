@@ -13,6 +13,7 @@ from typing import Any
 from crawler.blockdetect import CrawlBlocked, ProfileAvailability
 from crawler.checkpoint import CheckpointStore
 from crawler.config import CrawlerConfig, load_config
+from crawler.downloader import MediaDownloader
 from crawler.humanize import (
     CooldownFloorError,
     Humanizer,
@@ -43,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--repair",
         action="store_true",
         help="Re-run only the reels section for a profile, merging enriched fields by ID.",
+    )
+    parser.add_argument(
+        "--repair-media",
+        action="store_true",
+        help="Re-crawl sections with expired (403/410) media URLs and retry downloading those items.",
     )
     parser.add_argument("--skip-media", action="store_true", help="Skip downloading media files")
     parser.add_argument(
@@ -138,6 +144,23 @@ def _compute_count_fill_rate(jsonl_path: Path) -> dict[str, Any]:
     }
 
 
+def _count_dash_only(jsonl_path: Path) -> int:
+    if not jsonl_path.exists():
+        return 0
+    cnt = 0
+    for raw in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("media_missing_reason") == "dash_only":
+            cnt += 1
+    return cnt
+
+
 def _write_summary(
     *,
     profile_dir: Path,
@@ -147,6 +170,7 @@ def _write_summary(
     sections: dict[str, dict[str, Any]],
     max_items: int | None,
     skip_media: bool,
+    checkpoint: CheckpointStore | None = None,
 ) -> dict[str, Any]:
     posts_count = int(sections.get("posts", {}).get("total_items", 0))
     reels_count = int(sections.get("reels", {}).get("total_items", 0))
@@ -190,6 +214,21 @@ def _write_summary(
                     f"stored null with counts_missing_reason='not_in_response'{hint})"
                 )
 
+    media_counts = (
+        checkpoint.get_media_status_counts(profile_id)
+        if checkpoint is not None
+        else {"overall": {"done": 0, "failed": 0, "expired": 0, "pending": 0}, "by_section": {}}
+    )
+    expired_n = int(media_counts["overall"].get("expired", 0))
+    failed_n = int(media_counts["overall"].get("failed", 0))
+    if expired_n > 0:
+        gaps.append(f"media: {expired_n} signed URL(s) expired (HTTP 403/410 — run --repair-media to backfill)")
+    if failed_n > 0:
+        gaps.append(f"media: {failed_n} asset download(s) failed — re-run with --resume to retry")
+    dash_reels = _count_dash_only(profile_dir / "reels.jsonl")
+    if dash_reels > 0:
+        gaps.append(f"reels: {dash_reels} video(s) are dash_only (no progressive MP4 URL or ffmpeg missing)")
+
     summary: dict[str, Any] = {
         "profile_id": profile_id,
         "profile_key": header_res.profile_key,
@@ -203,6 +242,7 @@ def _write_summary(
             "about": len(header_res.profile.about),
         },
         "count_fill_rate": count_fill_rate,
+        "media_counts": media_counts,
         "stop_reasons": stop_reasons,
         "confirmation_paths": confirmation_paths,
         "sections": sections,
@@ -232,16 +272,30 @@ async def crawl_profile(
     max_items: int | None = None,
     resume: bool = True,
     repair: bool = False,
+    repair_media: bool = False,
     skip_media: bool = False,
+    downloader: MediaDownloader | None = None,
     end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
 ) -> dict[str, Any]:
-    """Run resolve -> header -> posts -> reels sequentially (or reels-only when repair=True)."""
+    """Run resolve -> header -> posts -> reels sequentially (or selective repair modes)."""
     target = await resolve(url, session)
     output_root = Path(cfg.paths.output_dir)
+    active_downloader = None if skip_media else downloader
 
-    if repair:
+    expired_rows: list[dict[str, Any]] = []
+    expired_item_ids: set[str] = set()
+    expired_sections: set[str] = set()
+    if repair_media:
+        cached = _load_existing_header_result(target, output_root)
+        lookup_pid = target.profile_id or (cached.profile.id if cached else None) or target.slug
+        if lookup_pid:
+            expired_rows = checkpoint.get_media_by_status(lookup_pid, "expired")
+            expired_item_ids = {str(r["item_id"]) for r in expired_rows if r.get("item_id")}
+            expired_sections = {str(r.get("section_name") or "") for r in expired_rows}
+
+    if repair or (repair_media and "header" not in expired_sections):
         header_res = _load_existing_header_result(target, output_root)
         if header_res is None:
             header_res = await crawl_header(
@@ -251,6 +305,8 @@ async def crawl_profile(
                 output_dir=output_root,
                 humanizer=humanizer,
                 resume=False,
+                downloader=active_downloader,
+                force_media_retry=repair_media,
             )
     else:
         header_res = await crawl_header(
@@ -259,35 +315,63 @@ async def crawl_profile(
             checkpoint,
             output_dir=output_root,
             humanizer=humanizer,
-            resume=resume,
+            resume=False if repair_media else resume,
+            downloader=active_downloader,
+            force_media_retry=repair_media,
         )
 
     profile_dir = header_res.profile_json_path.parent
     profile_id = target.profile_id or header_res.profile.id or header_res.profile_key
     sections: dict[str, dict[str, Any]] = {}
 
-    if repair:
+    if repair_media and not expired_rows:
+        expired_rows = checkpoint.get_media_by_status(profile_id, "expired")
+        expired_item_ids = {str(r["item_id"]) for r in expired_rows if r.get("item_id")}
+        expired_sections = {str(r.get("section_name") or "") for r in expired_rows}
+
+    def _preserve_existing_section(sec_name: str, item_type: str) -> None:
         summary_path = profile_dir / "summary.json"
         if summary_path.exists():
             existing_sum = json.loads(summary_path.read_text(encoding="utf-8"))
-            existing_posts = (existing_sum.get("sections") or {}).get("posts")
-            if isinstance(existing_posts, dict):
-                sections["posts"] = dict(existing_posts)
-        if "posts" not in sections:
-            posts_cnt = len(checkpoint.get_items(profile_id, "post"))
-            posts_state = checkpoint.get_resume_state(profile_id, "posts")
-            sections["posts"] = {
-                "stop_reason": (posts_state.stop_reason if posts_state and posts_state.stop_reason else "SKIPPED_REPAIR"),
-                "new_items": 0,
-                "total_items": posts_cnt,
-                "scrolls": 0,
-                "skipped_done": True,
-                "last_cursor": posts_state.last_cursor if posts_state else None,
-                "confirmation_path": None,
-            }
-        section_specs: tuple[tuple[str, str, Any, dict[str, Any]], ...] = (
+            existing_sec = (existing_sum.get("sections") or {}).get(sec_name)
+            if isinstance(existing_sec, dict):
+                sections[sec_name] = dict(existing_sec)
+                return
+        cnt = len(checkpoint.get_items(profile_id, item_type))
+        st = checkpoint.get_resume_state(profile_id, sec_name)
+        sections[sec_name] = {
+            "stop_reason": (st.stop_reason if st and st.stop_reason else "SKIPPED_REPAIR"),
+            "new_items": 0,
+            "total_items": cnt,
+            "scrolls": 0,
+            "skipped_done": True,
+            "last_cursor": st.last_cursor if st else None,
+            "confirmation_path": None,
+        }
+
+    if repair:
+        _preserve_existing_section("posts", "post")
+        section_specs: list[tuple[str, str, Any, dict[str, Any]]] = [
             ("reels", "reel", crawl_reels, {}),
-        )
+        ]
+        effective_resume = False
+    elif repair_media:
+        target_secs = {s for s in expired_sections if s in ("posts", "reels")}
+        if not target_secs and expired_rows:
+            target_secs = {"posts", "reels"}
+        section_specs = []
+        if "posts" in target_secs:
+            section_specs.append(
+                ("posts", "post", crawl_posts, {"force_media_retry": True, "repair_media_ids": expired_item_ids})
+            )
+        else:
+            _preserve_existing_section("posts", "post")
+        if "reels" in target_secs:
+            section_specs.append(
+                ("reels", "reel", crawl_reels, {"force_media_retry": True, "repair_media_ids": expired_item_ids})
+            )
+        else:
+            _preserve_existing_section("reels", "reel")
         effective_resume = False
     else:
         if header_res.availability in (ProfileAvailability.PRIVATE, ProfileAvailability.UNAVAILABLE):
@@ -308,12 +392,13 @@ async def crawl_profile(
                 sections=sections,
                 max_items=max_items,
                 skip_media=skip_media,
+                checkpoint=checkpoint,
             )
 
-        section_specs = (
+        section_specs = [
             ("posts", "post", crawl_posts, {"initial_batches": header_res.initial_batches}),
             ("reels", "reel", crawl_reels, {}),
-        )
+        ]
         effective_resume = resume
 
     for sec_name, item_type, fn, extra_kwargs in section_specs:
@@ -331,6 +416,7 @@ async def crawl_profile(
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
+                downloader=active_downloader,
                 **extra_kwargs,
             )
             sections[sec_name] = _section_dict(result)
@@ -350,6 +436,7 @@ async def crawl_profile(
                 sections=sections,
                 max_items=max_items,
                 skip_media=skip_media,
+                checkpoint=checkpoint,
             )
             raise
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -368,6 +455,7 @@ async def crawl_profile(
                 sections=sections,
                 max_items=max_items,
                 skip_media=skip_media,
+                checkpoint=checkpoint,
             )
             raise
 
@@ -379,6 +467,7 @@ async def crawl_profile(
         sections=sections,
         max_items=max_items,
         skip_media=skip_media,
+        checkpoint=checkpoint,
     )
 
 
@@ -389,10 +478,13 @@ async def run_crawl(
     max_items: int | None = None,
     resume: bool = True,
     repair: bool = False,
+    repair_media: bool = False,
     skip_media: bool = False,
     session: Any | None = None,
     checkpoint: CheckpointStore | None = None,
     humanizer: Humanizer | None = None,
+    downloader: MediaDownloader | None = None,
+    media_transport: Any | None = None,
     end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
@@ -405,6 +497,10 @@ async def run_crawl(
         rate_limiter=TokenBucketRateLimiter.from_config(cfg.limits, sleep_fn=sleep_fn),
         sleep_fn=sleep_fn,
     )
+    own_downloader = (not skip_media) and downloader is None
+    dl: MediaDownloader | None = None
+    if not skip_media:
+        dl = downloader or MediaDownloader.from_config(store, cfg, transport=media_transport, sleep_fn=sleep_fn)
     summaries: list[dict[str, Any]] = []
 
     try:
@@ -418,7 +514,9 @@ async def run_crawl(
                 max_items=max_items,
                 resume=resume,
                 repair=repair,
+                repair_media=repair_media,
                 skip_media=skip_media,
+                downloader=dl,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
@@ -435,7 +533,9 @@ async def run_crawl(
                 max_items=max_items,
                 resume=resume,
                 repair=repair,
+                repair_media=repair_media,
                 skip_media=skip_media,
+                downloader=dl,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
@@ -445,6 +545,8 @@ async def run_crawl(
         store.flush()
         return 130, summaries
     finally:
+        if own_downloader and dl is not None:
+            await dl.aclose()
         store.flush()
         if own_checkpoint:
             store.close()
@@ -491,7 +593,9 @@ async def _run_urls_in_session(
     max_items: int | None,
     resume: bool,
     repair: bool,
+    repair_media: bool,
     skip_media: bool,
+    downloader: MediaDownloader | None,
     end_confirm_scrolls: int | None,
     wait_timeout: float,
     sleep_fn: Any,
@@ -508,7 +612,9 @@ async def _run_urls_in_session(
                 max_items=max_items,
                 resume=resume,
                 repair=repair,
+                repair_media=repair_media,
                 skip_media=skip_media,
+                downloader=downloader,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
@@ -579,6 +685,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_items=args.max_items,
                 resume=args.resume,
                 repair=args.repair,
+                repair_media=args.repair_media,
                 skip_media=args.skip_media,
             )
         )

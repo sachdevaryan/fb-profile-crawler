@@ -26,3 +26,14 @@ This document tracks verified platform, API, and extraction limitations observed
 - Photo grid payloads (`ProfileCometAppSectionFeedPaginationQuery` / `ProfileCometAppCollectionPhotosRendererPaginationQuery`) omit `created_at` timestamps; `Photo.created_at` stays `null` unless present on an attachment node.
 - Individual comment text threads (`CommentsListComponentsPaginationQuery`) are intentionally not crawled; aggregate `comment_count` is extracted on posts and reels.
 
+---
+
+## 4. Signed Media URL Expiration (`403`/`410`) & DASH-Only Video Streams
+- **Signed CDN URL expiration**: Facebook CDN URLs (`fbcdn.net`) carry short-lived query tokens that can return HTTP `403` or `410` if downloaded much later.
+  - **Mitigation**: `MediaDownloader` downloads each batch immediately after metadata is persisted (via cookie-free `httpx` streaming to `.part` files + SHA256 verification + atomic rename). Any `403`/`410` response marks SQLite `media.status = "expired"`, records `"expired_403_410"` on the item, and logs an actionable gap in `summary.json`. Re-running `python -m crawler.main --repair-media --url <profile_url>` selectively re-crawls only sections with expired assets and retries with refreshed URLs without duplicating items.
+- **DASH-only videos (`dash_only`)**: When a video/reel node omits `progressive_url` / progressive MP4 streams and exposes only separated `dash_video_url` + `dash_audio_url` tracks (or a DASH manifest with no progressive MP4), behavior depends on local `ffmpeg`:
+  - Without `ffmpeg` on `PATH` (or without downloadable DASH video+audio pair), no broken partial file is saved; the item records `local_path = null` and `media_missing_reason = "dash_only"`, and `summary.json["gaps"]` counts affected items.
+  - When separate `dash_video_url` and `dash_audio_url` exist and `ffmpeg` is available on `PATH`, `MediaDownloader` streams both tracks and muxes them into `{id}.mp4` (`quality_chosen = "DASH_MERGED"`).
+  - Live `fbcdn.net` media downloads and `ffprobe` codec checks remain unverified until user execution in a live run.
+
+

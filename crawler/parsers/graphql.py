@@ -1041,6 +1041,25 @@ def _extract_story_media(roots: list[Any]) -> tuple[list[str], list[str], list[M
     return image_urls, video_urls, media_assets
 
 
+def _detect_dash_info(roots: Sequence[Any]) -> tuple[bool, str | None, str | None]:
+    """Detect DASH-only manifests and extract separate video/audio track URLs when present."""
+    has_dash = False
+    dash_video: str | None = None
+    dash_audio: str | None = None
+    for sub in iter_dicts(roots):
+        if any(k in sub for k in ("dash_manifest", "dash_manifest_xml_string", "dash_manifests")) and (
+            sub.get("dash_manifest") or sub.get("dash_manifest_xml_string") or sub.get("dash_manifests")
+        ):
+            has_dash = True
+        if dash_video is None and sub.get("dash_video_url"):
+            dash_video = _as_str(sub.get("dash_video_url"))
+            has_dash = True
+        if dash_audio is None and sub.get("dash_audio_url"):
+            dash_audio = _as_str(sub.get("dash_audio_url"))
+            has_dash = True
+    return has_dash, dash_video, dash_audio
+
+
 def _extract_ranked_progressive_urls(video_node: dict[str, Any]) -> tuple[list[str], str | None]:
     """Extract progressive_urls ranked highest quality first (HD > SD > unlabelled)."""
     candidates: list[tuple[int, int, str | None, str]] = []
@@ -1379,6 +1398,8 @@ def _extract_reel_video(
     created_at = to_utc_datetime(creation_ts)
     text = _extract_story_message(roots)
     is_reel = default_is_reel or bool(permalink and "/reel/" in permalink)
+    has_dash, dash_v, dash_a = _detect_dash_info(video_nodes or roots)
+    media_missing_reason: str | None = "dash_only" if (not prog_urls and has_dash) else None
     if reaction_count is None or comment_count is None or share_count is None:
         missing_reason: str | None = "not_in_response"
     else:
@@ -1397,6 +1418,10 @@ def _extract_reel_video(
         progressive_url=prog_urls[0] if prog_urls else None,
         progressive_quality=best_quality,
         progressive_urls=prog_urls,
+        quality_chosen=best_quality,
+        media_missing_reason=media_missing_reason,
+        dash_video_url=dash_v,
+        dash_audio_url=dash_a,
         thumbnail_url=thumb,
         duration_ms=_as_int(media_node.get("playable_duration_in_ms")),
         duration_seconds=_as_float(media_node.get("length_in_second")),

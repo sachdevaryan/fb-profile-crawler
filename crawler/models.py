@@ -35,6 +35,8 @@ class MediaAsset(BaseModel):
     height: int | None = None
     duration_ms: int | None = None
     accessibility_caption: str | None = None
+    sha256: str | None = None
+    size_bytes: int | None = None
 
 
 class AboutSection(BaseModel):
@@ -63,7 +65,11 @@ class Profile(BaseModel):
     friend_count: int | None = None
     friend_count_text: str | None = None
     profile_photo_url: str | None = None
+    profile_photo_local_path: str | None = None
+    profile_photo_sha256: str | None = None
     cover_photo_url: str | None = None
+    cover_photo_local_path: str | None = None
+    cover_photo_sha256: str | None = None
     about: list[AboutSection] = Field(default_factory=list)
 
 
@@ -89,6 +95,8 @@ class Post(BaseModel):
     image_urls: list[str] = Field(default_factory=list)
     video_urls: list[str] = Field(default_factory=list)
     media: list[MediaAsset] = Field(default_factory=list)
+    media_local_paths: list[str] = Field(default_factory=list)
+    media_sha256s: dict[str, str] = Field(default_factory=dict)
     reaction_count: int | None = None
     reaction_breakdown: dict[str, int] = Field(default_factory=dict)
     comment_count: int | None = None
@@ -113,6 +121,14 @@ class Video(BaseModel):
     progressive_quality: str | None = None
     progressive_urls: list[str] = Field(default_factory=list)
     thumbnail_url: str | None = None
+    local_path: str | None = None
+    sha256: str | None = None
+    thumbnail_local_path: str | None = None
+    thumbnail_sha256: str | None = None
+    quality_chosen: str | None = None
+    media_missing_reason: str | None = None
+    dash_video_url: str | None = None
+    dash_audio_url: str | None = None
     duration_ms: int | None = None
     duration_seconds: float | None = None
     play_count_raw: str | None = None
@@ -134,6 +150,8 @@ class Photo(BaseModel):
     permalink: str | None = None
     image_url: str | None = None
     thumbnail_url: str | None = None
+    local_path: str | None = None
+    sha256: str | None = None
     width: int | None = None
     height: int | None = None
     accessibility_caption: str | None = None

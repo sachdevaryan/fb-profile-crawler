@@ -44,6 +44,13 @@ def _has_output_data() -> bool:
     return False
 
 
+def _has_media_mp4s() -> bool:
+    output_dir = REPO_ROOT / "output"
+    if not output_dir.is_dir():
+        return False
+    return any(output_dir.rglob("*.mp4"))
+
+
 def main() -> int:
     console = Console()
     results: list[tuple[str, str, float, int]] = []
@@ -92,6 +99,17 @@ def main() -> int:
         console.print("\n[yellow]>>> Skipping validate_output (no profile data in output/).[/yellow]")
         results.append(("validate_output", "SKIP", 0.0, 0))
         results.append(("check_consistency", "SKIP", 0.0, 0))
+
+    if _has_media_mp4s():
+        console.print("\n[bold cyan]>>> Running check_media...[/bold cyan]")
+        t0 = time.monotonic()
+        proc_media = subprocess.run([sys.executable, "scripts/check_media.py", "output"], cwd=REPO_ROOT)
+        elapsed_media = time.monotonic() - t0
+        status_media = "PASS" if proc_media.returncode == 0 else "FAIL"
+        results.append(("check_media", status_media, elapsed_media, proc_media.returncode))
+    else:
+        console.print("\n[yellow]>>> Skipping check_media (no .mp4 files in output/).[/yellow]")
+        results.append(("check_media", "SKIP", 0.0, 0))
 
     console.print("")
     table = Table(title="Offline Verification Summary")

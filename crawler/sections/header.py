@@ -18,6 +18,7 @@ from crawler.blockdetect import (
     classify_profile_availability,
 )
 from crawler.checkpoint import CheckpointStore
+from crawler.downloader import MediaDownloader, download_profile_media
 from crawler.humanize import Humanizer
 from crawler.models import Profile
 from crawler.parsers.graphql import _merge_models, parse_header
@@ -84,6 +85,8 @@ async def crawl_header(
     output_dir: Path,
     humanizer: Humanizer,
     resume: bool = True,
+    downloader: MediaDownloader | None = None,
+    force_media_retry: bool = False,
 ) -> HeaderResult:
     """Extract profile header via SSR/GraphQL, reuse already-loaded page when possible."""
     page = session.page
@@ -141,6 +144,13 @@ async def crawl_header(
     key = _profile_key(target, profile)
     profile_dir = output_dir / key
     profile_dir.mkdir(parents=True, exist_ok=True)
+    if downloader is not None:
+        profile = await download_profile_media(
+            profile,
+            profile_dir=profile_dir,
+            downloader=downloader,
+            force_retry=force_media_retry,
+        )
     profile_json_path = profile_dir / "profile.json"
     profile_json_path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
 

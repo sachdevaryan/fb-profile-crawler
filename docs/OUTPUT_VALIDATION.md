@@ -1,6 +1,6 @@
 # Output Validation Report
 
-Generated: 2026-12-02 15:31:39 UTC | Threshold: 90% (posts text exempt for photo-only posts)
+Generated: 2026-12-02 16:27:01 UTC | Threshold: 90% (posts text exempt for photo-only posts)
 
 ## Integrity Checks
 

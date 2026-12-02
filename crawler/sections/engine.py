@@ -48,6 +48,34 @@ class SectionResult:
     confirmation_path: str | None = None
 
 
+_MEDIA_LINK_OVERWRITE_FIELDS = frozenset(
+    {
+        "local_path",
+        "sha256",
+        "thumbnail_local_path",
+        "thumbnail_sha256",
+        "quality_chosen",
+        "media_missing_reason",
+        "media_local_paths",
+        "media_sha256s",
+        "media",
+    }
+)
+_URL_REFRESH_FIELDS = frozenset(
+    {
+        "progressive_url",
+        "progressive_urls",
+        "progressive_quality",
+        "thumbnail_url",
+        "dash_video_url",
+        "dash_audio_url",
+        "image_urls",
+        "video_urls",
+        "media",
+    }
+)
+
+
 class JsonlSectionWriter:
     """Append-only incremental JSONL writer with late-merge rewrite and final JSON materialization."""
 
@@ -95,7 +123,12 @@ class JsonlSectionWriter:
             self._written_ids.add(item_id)
             self._records_by_id[item_id] = json.loads(serialized)
 
-    def merge_item(self, item: BaseModel | dict[str, Any]) -> bool:
+    def merge_item(
+        self,
+        item: BaseModel | dict[str, Any],
+        *,
+        overwrite_fields: frozenset[str] = frozenset(),
+    ) -> bool:
         """Merge updated fields into an existing JSONL record by ID; schedules rewrite at section end."""
         incoming = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)
         item_id = str(incoming.get("id") or "")
@@ -110,7 +143,7 @@ class JsonlSectionWriter:
             self._records_by_id[item_id] = incoming
             return True
 
-        merged, changed = merge_payload_dicts(existing, incoming)
+        merged, changed = merge_payload_dicts(existing, incoming, overwrite_fields=overwrite_fields)
         if not changed:
             return False
         self._records_by_id[item_id] = merged
@@ -269,7 +302,9 @@ class ScrollEngine:
         end_confirm_reload_max_items: int = 200,
         accepted_connections: tuple[str, ...] | None = None,
         on_new_item: Callable[[BaseModel], None] | None = None,
-        on_merge_item: Callable[[Any], None] | None = None,
+        on_merge_item: Callable[..., Any] | None = None,
+        on_batch_saved: Callable[[list[Any]], Awaitable[Sequence[Any] | None]] | None = None,
+        repair_media_ids: set[str] | None = None,
         resume: bool = True,
         wait_timeout: float = 4.0,
         sleep_fn: SleepFn = asyncio.sleep,
@@ -293,6 +328,8 @@ class ScrollEngine:
         self.accepted_connections = accepted_connections
         self.on_new_item = on_new_item
         self.on_merge_item = on_merge_item
+        self.on_batch_saved = on_batch_saved
+        self.repair_media_ids = set(repair_media_ids) if repair_media_ids else None
         self.resume = resume
         self.wait_timeout = wait_timeout
         self._sleep = sleep_fn
@@ -343,6 +380,30 @@ class ScrollEngine:
         saw_end_flag = False
         end_confirm_count = 0
         stall_detector = StallDetector(self.stall_config, now_fn=self._now)
+        pending_batch_items: list[Any] = []
+
+        async def _flush_batch_downloads() -> None:
+            if self.on_batch_saved is None or not pending_batch_items:
+                pending_batch_items.clear()
+                return
+            to_download = list(pending_batch_items)
+            pending_batch_items.clear()
+            updated = await self.on_batch_saved(to_download)
+            for upd in updated or ():
+                uid = str(getattr(upd, "id", ""))
+                if not uid:
+                    continue
+                upd_dict = json.loads(upd.model_dump_json()) if isinstance(upd, BaseModel) else dict(upd)
+                if self.on_merge_item is not None:
+                    self.on_merge_item(upd_dict, overwrite_fields=_MEDIA_LINK_OVERWRITE_FIELDS)
+                self.checkpoint.merge_item(
+                    self.profile_id,
+                    self.item_type,
+                    uid,
+                    upd_dict,
+                    overwrite_fields=_MEDIA_LINK_OVERWRITE_FIELDS,
+                )
+                records_cache[uid] = upd_dict
 
         def consume(
             batches: list[CollectedBatch],
@@ -368,14 +429,30 @@ class ScrollEngine:
                     existing_dict = records_cache.get(item_id)
                     if existing_dict is None:
                         existing_dict = self.checkpoint.get_item(self.profile_id, self.item_type, item_id)
-                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)
+                    is_expired_repair = bool(self.repair_media_ids and item_id in self.repair_media_ids)
+                    ov_fields = (
+                        frozenset(
+                            k for k in _URL_REFRESH_FIELDS if incoming_dict.get(k) not in (None, [], {}, "")
+                        )
+                        if is_expired_repair
+                        else frozenset()
+                    )
+                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict, overwrite_fields=ov_fields)
                     if changed:
                         if self.on_merge_item is not None:
-                            self.on_merge_item(merged_dict)
-                        self.checkpoint.merge_item(self.profile_id, self.item_type, item_id, merged_dict)
+                            self.on_merge_item(merged_dict, overwrite_fields=ov_fields)
+                        self.checkpoint.merge_item(
+                            self.profile_id,
+                            self.item_type,
+                            item_id,
+                            merged_dict,
+                            overwrite_fields=ov_fields,
+                        )
                         records_cache[item_id] = merged_dict
                         batch_merged += 1
                         logger.info("[%s:%s] Merged late fields into existing item id=%s", self.profile_id, self.section_name, item_id)
+                    if is_expired_repair:
+                        pending_batch_items.append(type(item).model_validate(merged_dict) if isinstance(item, BaseModel) else item)
                     continue
                 if self.max_items is not None and len(seen_ids) >= self.max_items:
                     hit_cap = True
@@ -390,6 +467,8 @@ class ScrollEngine:
                 if inserted:
                     new_saved += 1
                     batch_new += 1
+                    if self.repair_media_ids is None or item_id in self.repair_media_ids:
+                        pending_batch_items.append(item)
                 if self.max_items is not None and len(seen_ids) >= self.max_items:
                     hit_cap = True
                     break
@@ -456,6 +535,7 @@ class ScrollEngine:
             # Consume initial landing batches before scrolling
             initial_batches = self.collector.drain()
             init_new, _, init_pi, init_cap = consume(initial_batches)
+            await _flush_batch_downloads()
             if init_new > 0 or initial_batches:
                 stall_detector.record_progress(new_items=init_new, new_responses=len(initial_batches))
 
@@ -472,6 +552,7 @@ class ScrollEngine:
                 batches = await self.collector.wait_for_new(timeout=self.wait_timeout)
                 batches.extend(self.collector.drain())
                 batch_new, batch_skipped_seen, page_info, hit_cap = consume(batches)
+                await _flush_batch_downloads()
                 resp_delta = max(0, getattr(self.collector, "responses_seen", 0) - resp_before)
 
                 await self._check_block(last_cursor)

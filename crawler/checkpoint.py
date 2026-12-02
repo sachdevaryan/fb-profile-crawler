@@ -19,14 +19,21 @@ def _utc_now_iso() -> str:
 def merge_payload_dicts(
     existing: dict[str, Any] | None,
     incoming: dict[str, Any],
+    *,
+    overwrite_fields: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], bool]:
-    """Fill None/empty fields in existing from incoming and reconcile counts_missing_reason."""
+    """Fill None/empty fields in existing from incoming (or overwrite explicit fields)."""
     if not existing:
         return dict(incoming), True
 
     merged = dict(existing)
     changed = False
     for key, nxt in incoming.items():
+        if key in overwrite_fields:
+            if merged.get(key) != nxt:
+                merged[key] = nxt
+                changed = True
+            continue
         if nxt is None:
             continue
         cur = merged.get(key)
@@ -143,12 +150,26 @@ class CheckpointStore:
                     local_path TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     attempts INTEGER NOT NULL DEFAULT 0,
+                    bytes_written INTEGER NOT NULL DEFAULT 0,
+                    sha256 TEXT,
+                    section_name TEXT,
                     last_error TEXT,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (profile_id, url)
                 );
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(media);").fetchall()
+            }
+            for col_name, col_def in (
+                ("bytes_written", "INTEGER NOT NULL DEFAULT 0"),
+                ("sha256", "TEXT"),
+                ("section_name", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE media ADD COLUMN {col_name} {col_def};")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_items_lookup ON items (profile_id, item_type, fb_id);"
             )
@@ -310,6 +331,8 @@ class CheckpointStore:
         item_type: str,
         fb_id: str,
         payload: BaseModel | dict[str, Any],
+        *,
+        overwrite_fields: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any], bool]:
         """Merge non-empty fields from payload into an existing item row (or insert if missing)."""
         if isinstance(payload, BaseModel):
@@ -322,7 +345,7 @@ class CheckpointStore:
             inserted = self.upsert_item(profile_id, item_type, fb_id, incoming)
             return incoming, inserted
 
-        merged, changed = merge_payload_dicts(existing, incoming)
+        merged, changed = merge_payload_dicts(existing, incoming, overwrite_fields=overwrite_fields)
         if not changed:
             return existing, False
 
@@ -381,25 +404,33 @@ class CheckpointStore:
         item_id: str | None = None,
         media_type: str | None = None,
         local_path: str | None = None,
+        bytes_written: int | None = None,
+        sha256: str | None = None,
+        section_name: str | None = None,
         error: str | None = None,
         increment_attempts: bool = True,
     ) -> None:
-        """Record or update media download state and attempt counter."""
+        """Record or update media download state, byte count, sha256, and attempt counter."""
         now = _utc_now_iso()
         attempt_inc = 1 if increment_attempts else 0
+        written_val = int(bytes_written or 0)
         with self._conn:
             self._conn.execute(
                 """
                 INSERT INTO media (
-                    profile_id, url, item_id, media_type, local_path, status, attempts, last_error, updated_at
+                    profile_id, url, item_id, media_type, local_path, status, attempts,
+                    bytes_written, sha256, section_name, last_error, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(profile_id, url) DO UPDATE SET
                     item_id = COALESCE(excluded.item_id, media.item_id),
                     media_type = COALESCE(excluded.media_type, media.media_type),
                     local_path = COALESCE(excluded.local_path, media.local_path),
                     status = excluded.status,
                     attempts = media.attempts + ?,
+                    bytes_written = CASE WHEN excluded.bytes_written > 0 THEN excluded.bytes_written ELSE media.bytes_written END,
+                    sha256 = COALESCE(excluded.sha256, media.sha256),
+                    section_name = COALESCE(excluded.section_name, media.section_name),
                     last_error = excluded.last_error,
                     updated_at = excluded.updated_at;
                 """,
@@ -411,10 +442,29 @@ class CheckpointStore:
                     local_path,
                     status,
                     attempt_inc,
+                    written_val,
+                    sha256,
+                    section_name,
                     error,
                     now,
                     attempt_inc,
                 ),
+            )
+            if status == "done" and item_id and media_type and media_type != "image":
+                self._conn.execute(
+                    """
+                    DELETE FROM media
+                    WHERE profile_id = ? AND item_id = ? AND media_type = ? AND status = 'expired' AND url != ?;
+                    """,
+                    (profile_id, item_id, media_type, url),
+                )
+
+    def clear_expired_for_item(self, profile_id: str, item_id: str) -> None:
+        """Remove obsolete expired media rows for an item after all of its assets download cleanly."""
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM media WHERE profile_id = ? AND item_id = ? AND status = 'expired';",
+                (profile_id, item_id),
             )
 
     def get_media_record(self, profile_id: str, url: str) -> dict[str, Any] | None:
@@ -424,3 +474,28 @@ class CheckpointStore:
             (profile_id, url),
         ).fetchone()
         return dict(row) if row is not None else None
+
+    def get_media_by_status(self, profile_id: str, status: str) -> list[dict[str, Any]]:
+        """Return all media rows matching status for a profile."""
+        rows = self._conn.execute(
+            "SELECT * FROM media WHERE profile_id = ? AND status = ? ORDER BY rowid;",
+            (profile_id, status),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_media_status_counts(self, profile_id: str) -> dict[str, Any]:
+        """Return per-section and overall media counts grouped by download status."""
+        rows = self._conn.execute(
+            "SELECT section_name, status, COUNT(*) AS cnt FROM media WHERE profile_id = ? GROUP BY section_name, status;",
+            (profile_id,),
+        ).fetchall()
+        overall: dict[str, int] = {"done": 0, "failed": 0, "expired": 0, "pending": 0}
+        by_section: dict[str, dict[str, int]] = {}
+        for row in rows:
+            sec = str(row["section_name"] or "other")
+            st = str(row["status"])
+            cnt = int(row["cnt"])
+            overall[st] = overall.get(st, 0) + cnt
+            sec_map = by_section.setdefault(sec, {"done": 0, "failed": 0, "expired": 0, "pending": 0})
+            sec_map[st] = sec_map.get(st, 0) + cnt
+        return {"overall": overall, "by_section": by_section}

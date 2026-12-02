@@ -75,6 +75,15 @@
 
 ---
 
+## Decision: Cookie-free immediate-batch media download via streaming .part files
+
+- **Date**: 2026-12-02 (Gate 2)
+- **Context**: `fbcdn.net` media URLs are signed with short expiry windows; deferring all downloads until an entire profile finishes scrolling risks HTTP `403`/`410` failures. Furthermore, sending Facebook session cookies to third-party CDN hosts leaks unnecessary credentials, and partial non-atomic writes corrupt resume state.
+- **Decision**: Download media immediately after each batch's metadata is persisted (`on_batch_saved` hook + profile header media download) using a cookie-free `httpx.AsyncClient` (`httpx.Cookies()` + cleared jar + normal browser `User-Agent`), bounded concurrency (`<= 3`), per-request throttling, `tenacity` backoff retries, Content-Type/Content-Length validation, SHA256 hashing, streaming `.part` files renamed atomically on completion, and SQLite `media` state (`done`/`failed`/`expired`). Mark `403`/`410` as `"expired"` with selective refresh via `--repair-media`, and record `"dash_only"` cleanly when no progressive MP4 URL is present (muxing via `ffmpeg` only if both DASH track URLs and `ffmpeg` exist).
+- **Why**: Immediate batch downloading minimizes signed URL expiration, cookie isolation eliminates accidental credential leakage, atomic `.part` renames + SQLite checkpoints guarantee corrupt partial files are never marked `done` on resume, and explicit `dash_only` / `expired` tracking ensures zero silent gaps.
+
+---
+
 ## Decision Template
 
 ### Title

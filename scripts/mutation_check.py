@@ -153,24 +153,6 @@ MUTATIONS: tuple[MutationCase, ...] = (
         name="ScrollEngine max_items cap off by one",
         rel_path="crawler/sections/engine.py",
         old_text=(
-            "            for item in items:\n"
-            "                item_id = str(item.id)\n"
-            "                if item_id in seen_ids:\n"
-            "                    ff_passed_ids.add(item_id)\n"
-            "                    batch_skipped_seen += 1\n"
-            "                    incoming_dict = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)\n"
-            "                    existing_dict = records_cache.get(item_id)\n"
-            "                    if existing_dict is None:\n"
-            "                        existing_dict = self.checkpoint.get_item(self.profile_id, self.item_type, item_id)\n"
-            "                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n"
-            "                    if changed:\n"
-            "                        if self.on_merge_item is not None:\n"
-            "                            self.on_merge_item(merged_dict)\n"
-            "                        self.checkpoint.merge_item(self.profile_id, self.item_type, item_id, merged_dict)\n"
-            "                        records_cache[item_id] = merged_dict\n"
-            "                        batch_merged += 1\n"
-            "                        logger.info(\"[%s:%s] Merged late fields into existing item id=%s\", self.profile_id, self.section_name, item_id)\n"
-            "                    continue\n"
             "                if self.max_items is not None and len(seen_ids) >= self.max_items:\n"
             "                    hit_cap = True\n"
             "                    break\n"
@@ -184,27 +166,11 @@ MUTATIONS: tuple[MutationCase, ...] = (
             "                if inserted:\n"
             "                    new_saved += 1\n"
             "                    batch_new += 1\n"
+            "                    if self.repair_media_ids is None or item_id in self.repair_media_ids:\n"
+            "                        pending_batch_items.append(item)\n"
             "                if self.max_items is not None and len(seen_ids) >= self.max_items:"
         ),
         new_text=(
-            "            for item in items:\n"
-            "                item_id = str(item.id)\n"
-            "                if item_id in seen_ids:\n"
-            "                    ff_passed_ids.add(item_id)\n"
-            "                    batch_skipped_seen += 1\n"
-            "                    incoming_dict = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)\n"
-            "                    existing_dict = records_cache.get(item_id)\n"
-            "                    if existing_dict is None:\n"
-            "                        existing_dict = self.checkpoint.get_item(self.profile_id, self.item_type, item_id)\n"
-            "                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n"
-            "                    if changed:\n"
-            "                        if self.on_merge_item is not None:\n"
-            "                            self.on_merge_item(merged_dict)\n"
-            "                        self.checkpoint.merge_item(self.profile_id, self.item_type, item_id, merged_dict)\n"
-            "                        records_cache[item_id] = merged_dict\n"
-            "                        batch_merged += 1\n"
-            "                        logger.info(\"[%s:%s] Merged late fields into existing item id=%s\", self.profile_id, self.section_name, item_id)\n"
-            "                    continue\n"
             "                if self.max_items is not None and len(seen_ids) > self.max_items:\n"
             "                    hit_cap = True\n"
             "                    break\n"
@@ -218,6 +184,8 @@ MUTATIONS: tuple[MutationCase, ...] = (
             "                if inserted:\n"
             "                    new_saved += 1\n"
             "                    batch_new += 1\n"
+            "                    if self.repair_media_ids is None or item_id in self.repair_media_ids:\n"
+            "                        pending_batch_items.append(item)\n"
             "                if self.max_items is not None and len(seen_ids) > self.max_items:"
         ),
         test_files=("tests/test_scroll_engine.py",),
@@ -312,8 +280,8 @@ MUTATIONS: tuple[MutationCase, ...] = (
     MutationCase(
         name="ScrollEngine late merge disabled",
         rel_path="crawler/sections/engine.py",
-        old_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n                    if changed:",
-        new_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n                    if False and changed:",
+        old_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict, overwrite_fields=ov_fields)\n                    if changed:",
+        new_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict, overwrite_fields=ov_fields)\n                    if False and changed:",
         test_files=("tests/test_scroll_engine.py",),
     ),
     MutationCase(
@@ -322,6 +290,27 @@ MUTATIONS: tuple[MutationCase, ...] = (
         old_text="    reaction_count: int | None = None\n    comment_count: int | None = None\n    share_count: int | None = None",
         new_text="    reaction_count: int | None = 0\n    comment_count: int | None = 0\n    share_count: int | None = 0",
         test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="MediaDownloader leaks cookies onto CDN request",
+        rel_path="crawler/downloader.py",
+        old_text="                        # Never carry cookies across requests\n                        client.cookies.clear()",
+        new_text='                        # Never carry cookies across requests\n                        client.headers["Cookie"] = "session=leaked_test_val"',
+        test_files=("tests/test_downloader.py",),
+    ),
+    MutationCase(
+        name="MediaDownloader renames .part before content-length validation",
+        rel_path="crawler/downloader.py",
+        old_text="        if expected_len is not None and expected_len > 0 and written != expected_len:\n            self._cleanup_part(part_path)\n            raise TransientMediaError(f\"Truncated download: {written}/{expected_len} bytes\")",
+        new_text="        if expected_len is not None and expected_len > 0 and written != expected_len:\n            part_path.replace(task.dest_path)\n            raise TransientMediaError(f\"Truncated download: {written}/{expected_len} bytes\")",
+        test_files=("tests/test_downloader.py",),
+    ),
+    MutationCase(
+        name="MediaDownloader marks failed download as done",
+        rel_path="crawler/downloader.py",
+        old_text='                self.checkpoint.record_media(\n                    task.profile_id,\n                    task.url,\n                    "failed",\n                    item_id=task.item_id,',
+        new_text='                self.checkpoint.record_media(\n                    task.profile_id,\n                    task.url,\n                    "done",\n                    item_id=task.item_id,',
+        test_files=("tests/test_downloader.py",),
     ),
 )
 
