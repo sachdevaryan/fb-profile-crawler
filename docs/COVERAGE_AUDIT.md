@@ -23,7 +23,7 @@ Files inspected: `0049`, `0052`, `0055`, `0060`, `0061`, `0079`, `0080`, `0081`,
 
 ### Findings & Parser Hardening
 - **Ads / Sponsored posts**: `sponsored_data` was `None` across all 25 captured timeline posts. Added an explicit guard in `parse_posts_page` to skip `Story` nodes where `sponsored_data is not None` so live feed ads are never recorded as profile posts.
-- **Reshared / Embedded posts (`attached_story`)**: The 4 extra `post_id`s (`27968512479469648`, `10163562011268192`, `10163564662803192` in `0052`; `10242900378547430` in `0061`) represent original third-party posts embedded inside a reshare and lack `creation_time`; `parse_posts_page` intentionally retains only the outer timeline story.
+- **Reshared / Embedded posts (`attached_story`)**: The 4 extra `post_id`s (`27968512479469648`, `10163562011268192`, `10163564662803192` in `0052`; `10242900378547430` in `0061`) represent original third-party posts embedded inside a reshare and lack `creation_time`. `parse_posts_page` keeps the outer timeline post as a single `Post` and preserves the reshared post metadata (`id`, `author_name`, `text`, `url`) on `Post.shared_post`.
 
 ---
 
@@ -40,3 +40,10 @@ Files inspected: `0049`, `0052`, `0055`, `0060`, `0061`, `0079`, `0080`, `0081`,
 ### SSR HTML Extraction (`parse_ssr_blobs`)
 When navigating directly to a profile URL (e.g. `/TinyTrouble3/reels/`), Facebook frequently embeds initial profile header and social context data in `<script type="application/json">` SSR payloads inside the HTML rather than firing `ProfileCometHeaderQuery` over `/api/graphql/`.
 Added `parse_ssr_blobs(html)` in `crawler/parsers/ssr.py` (exported from `crawler/parsers/__init__.py`) to extract JSON objects from `<script type="application/json">` tags so `parse_header` / `parse_about` can consume SSR HTML offline as well.
+
+---
+
+## 3. Audit Limitations & Validation Scope
+- **Self-referential count check**: The `25/25` `ProfileCometTimelineFeedRefetchQuery` check compares `parse_posts_page` output against a raw walk of those same captured JSON files—it confirms no captured stories are silently dropped by the parser, not that every post on the live profile was returned during that scroll session.
+- **Personal-profile-only validation**: Header and SSR parsing have so far been validated only against a single personal profile (`0044_ProfileCometHeaderQuery.txt`) and a synthetic SSR HTML fixture. Public Pages, `profile.php?id=...` profiles, and standalone video URLs remain unverified until HTML + GraphQL samples for those profile types are captured via `scripts/explore.py --tag ...`.
+

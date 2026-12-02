@@ -56,6 +56,15 @@ class Profile(BaseModel):
     about: list[AboutSection] = Field(default_factory=list)
 
 
+class SharedPost(BaseModel):
+    """Original post summary when a timeline Post is a reshare (attached_story)."""
+
+    id: str
+    author_name: str | None = None
+    text: str | None = None
+    url: str | None = None
+
+
 class Post(BaseModel):
     """Timeline post item with text, media references, and engagement counts."""
 
@@ -72,6 +81,7 @@ class Post(BaseModel):
     reaction_count: int | None = None
     comment_count: int | None = None
     share_count: int | None = None
+    shared_post: SharedPost | None = None
 
 
 class Video(BaseModel):

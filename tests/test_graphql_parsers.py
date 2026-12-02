@@ -133,3 +133,53 @@ def test_parse_photos_page_prefers_collection_page_info_and_dedups() -> None:
     assert photo.height == 1350
     assert page_info.end_cursor == "CURSOR_PHOTOS_END"
     assert page_info.has_next_page is False
+
+
+def test_parse_posts_page_extracts_shared_post_without_polluting_outer_post() -> None:
+    payload = [
+        {
+            "data": {
+                "node": {
+                    "timeline_list_feed_units": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "__typename": "Story",
+                                    "id": "story_outer_1",
+                                    "post_id": "5501",
+                                    "creation_time": 1700020000,
+                                    "permalink_url": "https://example.com/alex.example/posts/5501",
+                                    "actors": [{"id": "100000000000001", "name": "Alex Example"}],
+                                    "comet_sections": {
+                                        "content": {
+                                            "story": {
+                                                "message": None,
+                                                "attached_story": {
+                                                    "post_id": "8801",
+                                                    "actors": [{"name": "Original Author"}],
+                                                    "message": {"text": "Original shared message"},
+                                                    "permalink_url": "https://example.com/original/posts/8801",
+                                                },
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    ]
+    posts, _ = parse_posts_page(payload)
+    assert len(posts) == 1
+    post = posts[0]
+    assert post.id == "5501"
+    assert post.owner_name == "Alex Example"
+    assert post.text is None
+    assert post.shared_post is not None
+    assert post.shared_post.id == "8801"
+    assert post.shared_post.author_name == "Original Author"
+    assert post.shared_post.text == "Original shared message"
+    assert post.shared_post.url == "https://example.com/original/posts/8801"
+

@@ -17,7 +17,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from _common import SAMPLES_DIR  # noqa: E402
 
-_FILENAME_RE = re.compile(r"^\d+_(.+)\.txt$")
+_FILENAME_RE = re.compile(r"^(?:.+?_)?\d{4,}_(.+)\.txt$")
 _XSSI_PREFIX = "for (;;);"
 
 
@@ -145,3 +145,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

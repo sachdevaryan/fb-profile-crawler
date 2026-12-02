@@ -27,7 +27,7 @@ from crawler.parsers.graphql import (  # noqa: E402
 )
 
 SAMPLES_DIR = REPO_ROOT / "samples"
-_FILENAME_RE = re.compile(r"^\d+_(.+)\.txt$")
+_FILENAME_RE = re.compile(r"^(?:.+?_)?\d{4,}_(.+)\.txt$")
 
 _EXPECTED_FIELDS: dict[str, tuple[str, ...]] = {
     "Profile": (
@@ -214,3 +214,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

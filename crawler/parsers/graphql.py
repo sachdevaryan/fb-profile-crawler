@@ -17,6 +17,7 @@ from crawler.models import (
     Photo,
     Post,
     Profile,
+    SharedPost,
     Video,
 )
 
@@ -83,14 +84,16 @@ def _ensure_objects(payload: PayloadInput) -> list[dict[str, Any]]:
     return [obj for obj in payload if isinstance(obj, dict)]
 
 
-def iter_dicts(root: Any) -> Iterator[dict[str, Any]]:
+def iter_dicts(root: Any, *, exclude_keys: frozenset[str] = frozenset()) -> Iterator[dict[str, Any]]:
     """Iteratively yield every dict inside an arbitrary nested JSON structure."""
     stack: list[Any] = [root]
     while stack:
         current = stack.pop()
         if isinstance(current, dict):
             yield current
-            for value in reversed(list(current.values())):
+            for key, value in reversed(list(current.items())):
+                if key in exclude_keys:
+                    continue
                 if isinstance(value, (dict, list)):
                     stack.append(value)
         elif isinstance(current, list):
@@ -651,6 +654,7 @@ def _extract_post(story: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> 
     owner_id, owner_name = _extract_story_owner(story, roots)
     image_urls, video_urls, media_assets = _extract_story_media(roots)
     reactions, comments, shares = _extract_story_counts(roots)
+    shared_post = _extract_shared_post(roots)
 
     return Post(
         id=raw_id,
@@ -666,11 +670,12 @@ def _extract_post(story: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> 
         reaction_count=reactions,
         comment_count=comments,
         share_count=shares,
+        shared_post=shared_post,
     )
 
 
 def _extract_story_message(roots: list[Any]) -> str | None:
-    for node in iter_dicts(roots):
+    for node in iter_dicts(roots, exclude_keys=frozenset({"attached_story"})):
         msg = node.get("message")
         txt = _extract_text(msg)
         if txt:
@@ -680,7 +685,7 @@ def _extract_story_message(roots: list[Any]) -> str | None:
 
 def _extract_story_owner(story: dict[str, Any], roots: list[Any]) -> tuple[str | None, str | None]:
     for source in [story, *roots]:
-        for node in iter_dicts(source):
+        for node in iter_dicts(source, exclude_keys=frozenset({"attached_story"})):
             actors = node.get("actors")
             if isinstance(actors, list) and actors and isinstance(actors[0], dict):
                 oid = _as_str(actors[0].get("id"))
@@ -695,6 +700,60 @@ def _extract_story_owner(story: dict[str, Any], roots: list[Any]) -> tuple[str |
                 if oid or oname:
                     return oid, oname
     return None, None
+
+
+def _extract_shared_post(roots: list[Any]) -> SharedPost | None:
+    """Extract reshared post metadata from attached_story subtrees."""
+    attached_roots: list[dict[str, Any]] = []
+    for node in iter_dicts(roots):
+        att = node.get("attached_story")
+        if isinstance(att, dict) and att:
+            attached_roots.append(att)
+    if not attached_roots:
+        return None
+
+    shared_id: str | None = None
+    fallback_id: str | None = None
+    author_name: str | None = None
+    text: str | None = None
+    permalink: str | None = None
+    fallback_url: str | None = None
+
+    for sub in iter_dicts(attached_roots):
+        if shared_id is None and sub.get("post_id"):
+            shared_id = _as_str(sub.get("post_id"))
+        if fallback_id is None and sub.get("id"):
+            fallback_id = _as_str(sub.get("id"))
+        if author_name is None:
+            actors = sub.get("actors")
+            if isinstance(actors, list) and actors and isinstance(actors[0], dict):
+                author_name = _as_str(actors[0].get("name"))
+        if text is None:
+            txt = _extract_text(sub.get("message"))
+            if txt:
+                text = txt
+        for url_key in ("permalink_url", "wwwURL", "url"):
+            candidate_url = _as_str(sub.get(url_key))
+            if not candidate_url:
+                continue
+            if url_key in ("permalink_url", "wwwURL") or any(
+                seg in candidate_url for seg in ("/posts/", "/reel/", "/videos/", "/photo", "pfbid")
+            ):
+                if permalink is None:
+                    permalink = candidate_url
+            elif fallback_url is None:
+                fallback_url = candidate_url
+
+    resolved_id = shared_id or fallback_id
+    resolved_url = permalink or fallback_url
+    if not resolved_id and not (author_name or text or resolved_url):
+        return None
+    return SharedPost(
+        id=resolved_id or (resolved_url or "unknown"),
+        author_name=author_name,
+        text=text,
+        url=resolved_url,
+    )
 
 
 def _extract_story_media(roots: list[Any]) -> tuple[list[str], list[str], list[MediaAsset]]:
@@ -1045,6 +1104,8 @@ def _merge_posts(base: Post, incoming: Post) -> Post:
     merged.image_urls = merged_images
     merged.video_urls = merged_videos
     merged.media = merged_media
+    if base.shared_post is not None and incoming.shared_post is not None:
+        merged.shared_post = _merge_models(base.shared_post, incoming.shared_post)
     return merged
 
 
