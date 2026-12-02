@@ -6,6 +6,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class OwnerRef(BaseModel):
+    """Canonical owner reference resolved from a video, reel, or profile payload."""
+
+    id: str
+    name: str | None = None
+    url: str | None = None
+
+
 class PageInfo(BaseModel):
     """GraphQL Relay pagination cursor state."""
 
@@ -79,6 +87,7 @@ class Post(BaseModel):
     video_urls: list[str] = Field(default_factory=list)
     media: list[MediaAsset] = Field(default_factory=list)
     reaction_count: int | None = None
+    reaction_breakdown: dict[str, int] = Field(default_factory=dict)
     comment_count: int | None = None
     share_count: int | None = None
     shared_post: SharedPost | None = None
@@ -92,15 +101,19 @@ class Video(BaseModel):
     is_reel: bool = False
     owner_id: str | None = None
     owner_name: str | None = None
+    owner_url: str | None = None
     permalink: str | None = None
     title: str | None = None
     text: str | None = None
     created_at: datetime | None = None
     progressive_url: str | None = None
+    progressive_quality: str | None = None
     progressive_urls: list[str] = Field(default_factory=list)
     thumbnail_url: str | None = None
     duration_ms: int | None = None
     duration_seconds: float | None = None
+    play_count_raw: str | None = None
+    play_count_approx: int | None = None
     view_count: int | None = None
     view_count_text: str | None = None
     reaction_count: int | None = None

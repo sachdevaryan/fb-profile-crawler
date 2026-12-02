@@ -1,4 +1,4 @@
-"""Parser for intercepted Facebook /api/graphql/ response payloads."""
+"""Parser for intercepted Facebook /api/graphql/ and SSR response payloads."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from crawler.models import (
     AboutSection,
     MediaAsset,
+    OwnerRef,
     PageInfo,
     Photo,
     Post,
@@ -20,12 +22,18 @@ from crawler.models import (
     SharedPost,
     Video,
 )
+from crawler.parsers.diagnostics import (
+    DEFAULT_DIAGNOSTICS_DIR,
+    write_zero_item_diagnostic,
+)
+from crawler.parsers.ssr import parse_ssr_blobs
 
 logger = logging.getLogger(__name__)
 
 _XSSI_PREFIX = "for (;;);"
 _COMPACT_COUNT_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*([KMB])?\b", re.IGNORECASE)
 _MULTIPLIERS = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
+_QUALITY_RANK = {"HD": 3, "SD": 1}
 
 PayloadInput = Sequence[dict[str, Any]] | str
 
@@ -77,9 +85,16 @@ def _strip_xssi(text: str) -> str:
     return stripped
 
 
+def _looks_like_html(text: str) -> bool:
+    head = text.lstrip()[:2048].lower()
+    return head.startswith("<!doctype") or head.startswith("<html") or "<script" in head
+
+
 def _ensure_objects(payload: PayloadInput) -> list[dict[str, Any]]:
-    """Normalize raw string or pre-parsed list into a list of dicts."""
+    """Normalize HTML, raw GraphQL string, or pre-parsed list into a list of dicts."""
     if isinstance(payload, str):
+        if _looks_like_html(payload):
+            return parse_ssr_blobs(payload)
         return parse_response(payload)
     return [obj for obj in payload if isinstance(obj, dict)]
 
@@ -108,11 +123,12 @@ def find_nodes(
     typename: str | None = None,
     required_keys: Iterable[str] = (),
     predicate: Callable[[dict[str, Any]], bool] | None = None,
+    exclude_keys: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Find all dicts in root matching __typename, required_keys, and/or predicate."""
     req = tuple(required_keys)
     matches: list[dict[str, Any]] = []
-    for node in iter_dicts(root):
+    for node in iter_dicts(root, exclude_keys=exclude_keys):
         if typename is not None and node.get("__typename") != typename:
             continue
         if req and not all(key in node for key in req):
@@ -199,6 +215,8 @@ def extract_page_info(
                 k in path_tokens for k in ("pageItems", "aggregated_fb_shorts")
             ):
                 score -= 25
+            if "stars_send_payments" in path_tokens:
+                score -= 35
             candidates.append((score, data["page_info"]))
 
         for parent_key, parent in _iter_dicts_with_key(obj):
@@ -210,10 +228,18 @@ def extract_page_info(
             score = 10
             if prefer_keys and parent_key in prefer_keys:
                 score += 60
-            if parent_key in ("aggregated_fb_shorts", "timeline_list_feed_units", "pageItems", "profile_tile_sections"):
+            if parent_key in (
+                "aggregated_fb_shorts",
+                "timeline_list_feed_units",
+                "pageItems",
+                "profile_tile_sections",
+                "video_feed_unit_feed",
+            ):
                 score += 30
             if parent_key == "timeline_nav_app_sections":
                 score -= 25
+            if parent_key == "stars_send_payments":
+                score -= 35
             if parent_key == "items" and "end_cursor" not in pi:
                 score -= 20
             if pi.get("end_cursor"):
@@ -266,11 +292,19 @@ def _edge_index_from_path(path: Any) -> int | None:
     return None
 
 
-def _group_deferred_by_edge(objs: Sequence[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+def _group_deferred_by_edge(
+    objs: Sequence[dict[str, Any]],
+    *,
+    path_contains: str | None = None,
+) -> dict[int, list[dict[str, Any]]]:
     """Group deferred JSON objects by their parent edge index when present in path."""
     grouped: dict[int, list[dict[str, Any]]] = {}
     for obj in objs[1:]:
-        edge_idx = _edge_index_from_path(obj.get("path"))
+        path = obj.get("path")
+        if path_contains is not None:
+            if not isinstance(path, list) or path_contains not in path:
+                continue
+        edge_idx = _edge_index_from_path(path)
         if edge_idx is not None:
             grouped.setdefault(edge_idx, []).append(obj)
     return grouped
@@ -346,8 +380,36 @@ def _extract_intro_card_section(user: dict[str, Any]) -> AboutSection | None:
     )
 
 
-def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
-    """Parse profile header payloads into (list[Profile], PageInfo)."""
+def _extract_header_bio_and_category(user: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Extract bio and category across personal, Page, and delegate_page header shapes."""
+    bio = _as_str(user.get("bio")) or _extract_text(user.get("profile_status_text"))
+    category = _as_str(user.get("category_name"))
+
+    header_top = user.get("header_top_row")
+    if isinstance(header_top, dict) and isinstance(header_top.get("profile_user"), dict):
+        pu = header_top["profile_user"]
+        ps = pu.get("profile_status")
+        if not bio and isinstance(ps, dict):
+            bio = _extract_text(ps.get("profile_status_text"))
+        if not category:
+            category = _as_str(pu.get("category_name"))
+
+    dp = user.get("delegate_page")
+    if isinstance(dp, dict):
+        if not bio:
+            bio = _extract_text(dp.get("best_description"))
+        if not category:
+            category = _as_str(dp.get("category_name"))
+
+    return bio, category
+
+
+def parse_header(
+    payload: PayloadInput,
+    *,
+    diagnostics_dir: Path | None = DEFAULT_DIAGNOSTICS_DIR,
+) -> tuple[list[Profile], PageInfo]:
+    """Parse GraphQL or SSR profile header payloads into (list[Profile], PageInfo)."""
     objs = _ensure_objects(payload)
     page_info = extract_page_info(objs)
     profiles_by_id: dict[str, Profile] = {}
@@ -374,6 +436,7 @@ def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
                 "profilePicLarge" in d
                 or "cover_photo" in d
                 or "profile_social_context" in d
+                or "delegate_page" in d
                 or d.get("__isProfile") in ("User", "Page")
             )
         ),
@@ -420,6 +483,7 @@ def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
 
         profile_url = _as_str(user.get("url"))
         username = _as_str(user.get("username_for_profile")) or _vanity_from_url(profile_url)
+        bio, category = _extract_header_bio_and_category(user)
         intro_section = _extract_intro_card_section(user)
 
         candidate = Profile(
@@ -427,8 +491,8 @@ def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
             name=_as_str(user.get("name")),
             username=username,
             url=profile_url,
-            bio=_as_str(user.get("bio")) or _extract_text(user.get("profile_status_text")),
-            category=_as_str(user.get("category_name")),
+            bio=bio,
+            category=category,
             follower_count=follower_count,
             follower_count_text=follower_text,
             friend_count=friend_count,
@@ -444,10 +508,17 @@ def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
         else:
             profiles_by_id[raw_id] = _merge_models(existing, candidate)
 
+    if not profiles_by_id:
+        write_zero_item_diagnostic("parse_header", objs, diagnostics_dir=diagnostics_dir)
+
     return list(profiles_by_id.values()), page_info
 
 
-def parse_about(payload: PayloadInput) -> tuple[list[AboutSection], PageInfo]:
+def parse_about(
+    payload: PayloadInput,
+    *,
+    diagnostics_dir: Path | None = DEFAULT_DIAGNOSTICS_DIR,
+) -> tuple[list[AboutSection], PageInfo]:
     """Parse About tab and ProfileTileSection payloads into (list[AboutSection], PageInfo)."""
     objs = _ensure_objects(payload)
     page_info = extract_page_info(
@@ -549,7 +620,9 @@ def parse_about(payload: PayloadInput) -> tuple[list[AboutSection], PageInfo]:
                             item_url = _as_str(rng["entity"].get("url"))
                             if item_url:
                                 break
-                detail = _extract_text(item_subtitle.get("text") if isinstance(item_subtitle.get("text"), dict) else item_subtitle) or _extract_text(target.get("subtitle"))
+                detail = _extract_text(
+                    item_subtitle.get("text") if isinstance(item_subtitle.get("text"), dict) else item_subtitle
+                ) or _extract_text(target.get("subtitle"))
                 if item_text:
                     values.append(item_text)
                 if item_text or item_url:
@@ -573,10 +646,17 @@ def parse_about(payload: PayloadInput) -> tuple[list[AboutSection], PageInfo]:
             fields=fields,
         )
 
+    if not sections_by_id:
+        write_zero_item_diagnostic("parse_about", objs, diagnostics_dir=diagnostics_dir)
+
     return list(sections_by_id.values()), page_info
 
 
-def parse_posts_page(payload: PayloadInput) -> tuple[list[Post], PageInfo]:
+def parse_posts_page(
+    payload: PayloadInput,
+    *,
+    diagnostics_dir: Path | None = DEFAULT_DIAGNOSTICS_DIR,
+) -> tuple[list[Post], PageInfo]:
     """Parse timeline feed and refetch payloads into (list[Post], PageInfo)."""
     objs = _ensure_objects(payload)
     page_info = extract_page_info(objs, prefer_keys=("timeline_list_feed_units",))
@@ -625,6 +705,9 @@ def parse_posts_page(payload: PayloadInput) -> tuple[list[Post], PageInfo]:
         else:
             posts_by_id[post.id] = _merge_posts(existing, post)
 
+    if not posts_by_id:
+        write_zero_item_diagnostic("parse_posts_page", objs, diagnostics_dir=diagnostics_dir)
+
     return list(posts_by_id.values()), page_info
 
 
@@ -653,7 +736,7 @@ def _extract_post(story: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> 
     text = _extract_story_message(roots)
     owner_id, owner_name = _extract_story_owner(story, roots)
     image_urls, video_urls, media_assets = _extract_story_media(roots)
-    reactions, comments, shares = _extract_story_counts(roots)
+    reactions, breakdown, comments, shares = _extract_story_counts(roots)
     shared_post = _extract_shared_post(roots)
 
     return Post(
@@ -668,6 +751,7 @@ def _extract_post(story: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> 
         video_urls=video_urls,
         media=media_assets,
         reaction_count=reactions,
+        reaction_breakdown=breakdown,
         comment_count=comments,
         share_count=shares,
         shared_post=shared_post,
@@ -684,22 +768,42 @@ def _extract_story_message(roots: list[Any]) -> str | None:
 
 
 def _extract_story_owner(story: dict[str, Any], roots: list[Any]) -> tuple[str | None, str | None]:
+    oid, oname, _ = _extract_story_owner_full(story, roots)
+    return oid, oname
+
+
+def _extract_story_owner_full(
+    story: dict[str, Any],
+    roots: list[Any],
+) -> tuple[str | None, str | None, str | None]:
+    """Extract (owner_id, owner_name, owner_url) from actors/owner/owning_profile."""
+    owner_id: str | None = None
+    owner_name: str | None = None
+    owner_url: str | None = None
+
     for source in [story, *roots]:
         for node in iter_dicts(source, exclude_keys=frozenset({"attached_story"})):
             actors = node.get("actors")
             if isinstance(actors, list) and actors and isinstance(actors[0], dict):
-                oid = _as_str(actors[0].get("id"))
-                oname = _as_str(actors[0].get("name"))
-                if oid or oname:
-                    return oid, oname
+                a0 = actors[0]
+                owner_id = owner_id or _as_str(a0.get("id"))
+                owner_name = owner_name or _as_str(a0.get("name"))
+                owner_url = owner_url or _as_str(a0.get("url") or a0.get("profile_url"))
+            owner_obj = node.get("owner")
+            if isinstance(owner_obj, dict):
+                owner_id = owner_id or _as_str(owner_obj.get("id"))
+                owner_name = owner_name or _as_str(owner_obj.get("name"))
+                owner_url = owner_url or _as_str(owner_obj.get("url") or owner_obj.get("profile_url"))
             fb = node.get("feedback")
             if isinstance(fb, dict) and isinstance(fb.get("owning_profile"), dict):
                 op = fb["owning_profile"]
-                oid = _as_str(op.get("id"))
-                oname = _as_str(op.get("name"))
-                if oid or oname:
-                    return oid, oname
-    return None, None
+                owner_id = owner_id or _as_str(op.get("id"))
+                owner_name = owner_name or _as_str(op.get("name"))
+                owner_url = owner_url or _as_str(op.get("url"))
+            if owner_id and owner_name and owner_url:
+                return owner_id, owner_name, owner_url
+
+    return owner_id, owner_name, owner_url
 
 
 def _extract_shared_post(roots: list[Any]) -> SharedPost | None:
@@ -785,7 +889,7 @@ def _extract_story_media(roots: list[Any]) -> tuple[list[str], list[str], list[M
                         )
                     )
         elif typename == "Video":
-            prog_urls = _extract_progressive_urls(node)
+            prog_urls, _ = _extract_ranked_progressive_urls(node)
             for purl in prog_urls:
                 if purl not in video_urls:
                     video_urls.append(purl)
@@ -807,34 +911,70 @@ def _extract_story_media(roots: list[Any]) -> tuple[list[str], list[str], list[M
     return image_urls, video_urls, media_assets
 
 
-def _extract_progressive_urls(video_node: dict[str, Any]) -> list[str]:
-    urls: list[str] = []
+def _extract_ranked_progressive_urls(video_node: dict[str, Any]) -> tuple[list[str], str | None]:
+    """Extract progressive_urls ranked highest quality first (HD > SD > unlabelled)."""
+    candidates: list[tuple[int, int, str | None, str]] = []
+    seq = 0
     for sub in iter_dicts(video_node):
         prog_list = sub.get("progressive_urls")
         if isinstance(prog_list, list):
             for entry in prog_list:
-                if isinstance(entry, dict):
-                    u = _as_str(entry.get("progressive_url"))
-                    if u and u not in urls:
-                        urls.append(u)
+                if not isinstance(entry, dict):
+                    continue
+                url = _as_str(entry.get("progressive_url"))
+                if not url:
+                    continue
+                meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+                raw_q = _as_str(meta.get("quality"))
+                q_norm = raw_q.upper() if raw_q else None
+                rank = _QUALITY_RANK.get(q_norm or "", 2 if q_norm else 0)
+                candidates.append((rank, -seq, q_norm, url))
+                seq += 1
         single = _as_str(sub.get("progressive_url"))
-        if single and single not in urls:
-            urls.append(single)
-    return urls
+        if single:
+            candidates.append((0, -seq, None, single))
+            seq += 1
+
+    if not candidates:
+        return [], None
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    ordered_urls: list[str] = []
+    best_quality: str | None = None
+    for _, _, q_label, url in candidates:
+        if url not in ordered_urls:
+            ordered_urls.append(url)
+            if best_quality is None and q_label is not None:
+                best_quality = q_label
+    return ordered_urls, best_quality
 
 
-def _extract_story_counts(roots: list[Any]) -> tuple[int | None, int | None, int | None]:
+def _extract_story_counts(roots: list[Any]) -> tuple[int | None, dict[str, int], int | None, int | None]:
     reactions: int | None = None
+    breakdown: dict[str, int] = {}
     comments: int | None = None
     shares: int | None = None
 
-    for node in iter_dicts(roots):
+    for node in iter_dicts(roots, exclude_keys=frozenset({"attached_story"})):
         if reactions is None:
             rc = node.get("reaction_count")
             if isinstance(rc, dict) and "count" in rc:
                 reactions = _as_int(rc.get("count"))
             elif isinstance(rc, (int, float)):
                 reactions = _as_int(rc)
+        if not breakdown:
+            tr = node.get("top_reactions")
+            if isinstance(tr, dict):
+                for edge in tr.get("edges") or []:
+                    if not isinstance(edge, dict):
+                        continue
+                    r_node = edge.get("node") if isinstance(edge.get("node"), dict) else {}
+                    r_name = _as_str(r_node.get("localized_name"))
+                    r_count = _as_int(edge.get("reaction_count"))
+                    if r_count is None:
+                        r_count = parse_compact_count(edge.get("i18n_reaction_count"))
+                    if r_name and r_count is not None:
+                        breakdown[r_name] = r_count
         if comments is None:
             cri = node.get("comment_rendering_instance")
             if isinstance(cri, dict) and isinstance(cri.get("comments"), dict):
@@ -847,20 +987,23 @@ def _extract_story_counts(roots: list[Any]) -> tuple[int | None, int | None, int
                 shares = _as_int(sc.get("count"))
             elif isinstance(sc, (int, float)):
                 shares = _as_int(sc)
-        if reactions is not None and comments is not None and shares is not None:
-            break
 
-    return reactions, comments, shares
+    return reactions, breakdown, comments, shares
 
 
-def parse_reels_page(payload: PayloadInput) -> tuple[list[Video], PageInfo]:
-    """Parse Reels or Video section payloads into (list[Video], PageInfo)."""
+def parse_reels_page(
+    payload: PayloadInput,
+    *,
+    diagnostics_dir: Path | None = DEFAULT_DIAGNOSTICS_DIR,
+) -> tuple[list[Video], PageInfo]:
+    """Parse Reels or Video container payloads into (list[Video], PageInfo)."""
     objs = _ensure_objects(payload)
-    page_info = extract_page_info(objs, prefer_keys=("aggregated_fb_shorts", "pageItems"))
-    deferred_by_edge = _group_deferred_by_edge(objs)
+    page_info = extract_page_info(objs, prefer_keys=("aggregated_fb_shorts", "video_feed_unit_feed", "pageItems"))
     videos_by_id: dict[str, Video] = {}
 
-    reel_entries: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    # 1. ProfileCometAppCollectionReelsRendererPaginationQuery & AppSectionFeed (REELS)
+    shorts_deferred = _group_deferred_by_edge(objs, path_contains="aggregated_fb_shorts")
+    reel_entries: list[tuple[dict[str, Any], list[dict[str, Any]], bool]] = []
     seen_nodes: set[int] = set()
 
     for container in find_nodes(objs, required_keys=("aggregated_fb_shorts",)):
@@ -874,17 +1017,67 @@ def parse_reels_page(payload: PayloadInput) -> tuple[list[Video], PageInfo]:
             node = prn.get("node") if isinstance(prn, dict) else edge.get("node")
             if isinstance(node, dict):
                 seen_nodes.add(id(node))
-                reel_entries.append((node, deferred_by_edge.get(edge_idx, [])))
+                reel_entries.append((node, shorts_deferred.get(edge_idx, []), True))
 
     for prn_wrap in find_nodes(objs, required_keys=("profile_reel_node",)):
         prn = prn_wrap.get("profile_reel_node")
         node = prn.get("node") if isinstance(prn, dict) else None
         if isinstance(node, dict) and id(node) not in seen_nodes:
             seen_nodes.add(id(node))
-            reel_entries.append((node, []))
+            reel_entries.append((node, [], True))
 
-    for reel_node, extra_chunks in reel_entries:
-        video = _extract_reel_video(reel_node, extra_chunks)
+    # 2. FBUnifiedVideoRootWithEntrypointQuery: primary obj[0].data.video.creation_story
+    root_creation_chunks = [
+        o
+        for o in objs[1:]
+        if isinstance(o.get("path"), list)
+        and len(o["path"]) >= 2
+        and o["path"][0] == "video"
+        and o["path"][1] == "creation_story"
+    ]
+    for obj in objs:
+        data = obj.get("data")
+        if isinstance(data, dict) and isinstance(data.get("video"), dict):
+            cs = data["video"].get("creation_story")
+            if isinstance(cs, dict) and id(cs) not in seen_nodes:
+                seen_nodes.add(id(cs))
+                reel_entries.append((cs, root_creation_chunks, True))
+
+    # 3. FBUnifiedVideoContainerQuery / streamed video_feed_unit_feed edges
+    feed_deferred = _group_deferred_by_edge(objs, path_contains="video_feed_unit_feed")
+    for obj in objs:
+        path = obj.get("path")
+        data = obj.get("data")
+        if (
+            isinstance(path, list)
+            and "video_feed_unit_feed" in path
+            and len(path) >= 4
+            and path[-2] == "edges"
+            and isinstance(path[-1], int)
+            and isinstance(data, dict)
+            and isinstance(data.get("node"), dict)
+        ):
+            edge_idx = path[-1]
+            node = data["node"]
+            if id(node) not in seen_nodes:
+                seen_nodes.add(id(node))
+                chunks = [c for c in feed_deferred.get(edge_idx, []) if c is not obj]
+                reel_entries.append((node, chunks, True))
+
+    for container in find_nodes(objs, required_keys=("video_feed_unit_feed",)):
+        feed = container.get("video_feed_unit_feed")
+        if not isinstance(feed, dict):
+            continue
+        for edge_idx, edge in enumerate(feed.get("edges") or []):
+            if not isinstance(edge, dict):
+                continue
+            node = edge.get("node")
+            if isinstance(node, dict) and id(node) not in seen_nodes:
+                seen_nodes.add(id(node))
+                reel_entries.append((node, feed_deferred.get(edge_idx, []), True))
+
+    for reel_node, extra_chunks, default_is_reel in reel_entries:
+        video = _extract_reel_video(reel_node, extra_chunks, default_is_reel=default_is_reel)
         if video is None:
             continue
         existing = videos_by_id.get(video.id)
@@ -893,18 +1086,18 @@ def parse_reels_page(payload: PayloadInput) -> tuple[list[Video], PageInfo]:
         else:
             videos_by_id[video.id] = _merge_models(existing, video)
 
-    # Fallback for generic Video nodes when payload is not wrapped in aggregated_fb_shorts
+    # 4. Fallback for generic standalone Video nodes
     if not videos_by_id:
         for vnode in find_nodes(objs, typename="Video"):
             vid = _as_str(vnode.get("id"))
             if not vid:
                 continue
-            prog_urls = _extract_progressive_urls(vnode)
+            prog_urls, best_q = _extract_ranked_progressive_urls(vnode)
             permalink = _as_str(vnode.get("permalink_url") or vnode.get("shareable_url"))
             is_reel = bool(permalink and "/reel/" in permalink)
             thumb = _extract_uri((vnode.get("preferred_thumbnail") or {}).get("image")) or _extract_uri(
                 vnode.get("thumbnailImage")
-            )
+            ) or _as_str(vnode.get("first_frame_thumbnail"))
             owner = vnode.get("owner") if isinstance(vnode.get("owner"), dict) else {}
             view_text = _as_str(vnode.get("play_count_reduced"))
             view_count = _as_int(vnode.get("play_count") or vnode.get("video_view_count")) or parse_compact_count(
@@ -914,24 +1107,37 @@ def parse_reels_page(payload: PayloadInput) -> tuple[list[Video], PageInfo]:
                 id=vid,
                 is_reel=is_reel,
                 owner_id=_as_str(owner.get("id")),
+                owner_name=_as_str(owner.get("name")),
+                owner_url=_as_str(owner.get("url")),
                 permalink=permalink,
                 created_at=to_utc_datetime(vnode.get("created_time")),
                 progressive_url=prog_urls[0] if prog_urls else None,
+                progressive_quality=best_q,
                 progressive_urls=prog_urls,
                 thumbnail_url=thumb,
                 duration_ms=_as_int(vnode.get("playable_duration_in_ms")),
                 duration_seconds=_as_float(vnode.get("length_in_second")),
+                play_count_raw=view_text,
+                play_count_approx=view_count,
                 view_count=view_count,
                 view_count_text=view_text,
             )
             existing = videos_by_id.get(vid)
             videos_by_id[vid] = candidate if existing is None else _merge_models(existing, candidate)
 
+    if not videos_by_id:
+        write_zero_item_diagnostic("parse_reels_page", objs, diagnostics_dir=diagnostics_dir)
+
     return list(videos_by_id.values()), page_info
 
 
-def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> Video | None:
-    """Build a Video model from a reel Story node and its deferred feedback chunks."""
+def _extract_reel_video(
+    reel_node: dict[str, Any],
+    extra_chunks: list[dict[str, Any]],
+    *,
+    default_is_reel: bool = True,
+) -> Video | None:
+    """Build a Video model from a reel/video Story node and its deferred chunks."""
     roots: list[Any] = [reel_node, *extra_chunks]
     video_nodes = find_nodes(roots, typename="Video")
     media_node = video_nodes[0] if video_nodes else {}
@@ -940,21 +1146,35 @@ def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, 
     if not vid and isinstance(reel_node.get("video"), dict):
         vid = _as_str(reel_node["video"].get("id"))
     post_id = _as_str(reel_node.get("post_id"))
+    if not post_id:
+        for chunk in extra_chunks:
+            data = chunk.get("data")
+            if isinstance(data, dict) and data.get("post_id"):
+                post_id = _as_str(data.get("post_id"))
+                break
     if not vid:
         vid = post_id or _as_str(reel_node.get("id"))
     if not vid:
         logger.debug("Skipping reel node without video/post id")
         return None
 
-    owner_id, owner_name = _extract_story_owner(reel_node, roots)
+    owner_id, owner_name, owner_url = _extract_story_owner_full(reel_node, roots)
     if not owner_id and isinstance(media_node.get("owner"), dict):
         owner_id = _as_str(media_node["owner"].get("id"))
+    if not owner_name and isinstance(media_node.get("owner"), dict):
+        owner_name = _as_str(media_node["owner"].get("name"))
+    if not owner_url and isinstance(media_node.get("owner"), dict):
+        owner_url = _as_str(media_node["owner"].get("url"))
 
     prog_urls: list[str] = []
+    best_quality: str | None = None
     for vn in video_nodes:
-        for u in _extract_progressive_urls(vn):
+        ranked, q_label = _extract_ranked_progressive_urls(vn)
+        for u in ranked:
             if u not in prog_urls:
                 prog_urls.append(u)
+        if best_quality is None and q_label is not None:
+            best_quality = q_label
 
     permalink = _as_str(media_node.get("permalink_url") or media_node.get("shareable_url"))
     if not permalink:
@@ -967,6 +1187,7 @@ def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, 
     thumb = (
         _extract_uri((media_node.get("preferred_thumbnail") or {}).get("image"))
         or _extract_uri(media_node.get("thumbnailImage"))
+        or _as_str(media_node.get("first_frame_thumbnail"))
         or _extract_uri(media_node.get("image"))
     )
 
@@ -979,8 +1200,11 @@ def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, 
     comment_count: int | None = None
     share_count: int | None = None
     share_text: str | None = None
+    creation_ts = reel_node.get("creation_time") or media_node.get("created_time")
 
     for d in iter_dicts(roots):
+        if creation_ts is None and d.get("creation_time"):
+            creation_ts = d.get("creation_time")
         if reaction_count is None:
             for key in ("unified_reactors", "likers", "reaction_count"):
                 val = d.get(key)
@@ -995,23 +1219,28 @@ def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, 
         if share_count is None and isinstance(d.get("share_count"), dict):
             share_count = _as_int(d["share_count"].get("count"))
 
-    created_at = to_utc_datetime(reel_node.get("creation_time") or media_node.get("created_time"))
+    created_at = to_utc_datetime(creation_ts)
     text = _extract_story_message(roots)
+    is_reel = default_is_reel or bool(permalink and "/reel/" in permalink)
 
     return Video(
         id=vid,
         post_id=post_id,
-        is_reel=True,
+        is_reel=is_reel,
         owner_id=owner_id,
         owner_name=owner_name,
+        owner_url=owner_url,
         permalink=permalink,
         text=text,
         created_at=created_at,
         progressive_url=prog_urls[0] if prog_urls else None,
+        progressive_quality=best_quality,
         progressive_urls=prog_urls,
         thumbnail_url=thumb,
         duration_ms=_as_int(media_node.get("playable_duration_in_ms")),
         duration_seconds=_as_float(media_node.get("length_in_second")),
+        play_count_raw=view_text,
+        play_count_approx=view_count,
         view_count=view_count,
         view_count_text=view_text,
         reaction_count=reaction_count,
@@ -1021,7 +1250,88 @@ def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, 
     )
 
 
-def parse_photos_page(payload: PayloadInput) -> tuple[list[Photo], PageInfo]:
+def parse_video_owner(text_or_html: PayloadInput) -> OwnerRef | None:
+    """Resolve the primary video/reel author into an OwnerRef from SSR HTML or GraphQL."""
+    objs = _ensure_objects(text_or_html)
+    if not objs:
+        return None
+
+    # 1. Primary FBUnifiedVideoRootWithEntrypointQuery target: video.creation_story + deferred chunks
+    root_targets: list[Any] = []
+    for obj in objs:
+        data = obj.get("data")
+        if isinstance(data, dict) and isinstance(data.get("video"), dict):
+            cs = data["video"].get("creation_story")
+            if isinstance(cs, dict):
+                root_targets.append(cs)
+        path = obj.get("path")
+        if isinstance(path, list) and len(path) >= 2 and path[0] == "video" and path[1] == "creation_story":
+            root_targets.append(obj)
+
+    if root_targets:
+        owner = _owner_ref_from_roots(root_targets)
+        if owner is not None:
+            return owner
+
+    # 2. First edge in FBUnifiedVideoContainerQuery (video_feed_unit_feed.edges[0])
+    container_targets: list[Any] = []
+    for obj in objs:
+        path = obj.get("path")
+        if isinstance(path, list) and "video_feed_unit_feed" in path and _edge_index_from_path(path) == 0:
+            container_targets.append(obj)
+    for container in find_nodes(objs, required_keys=("video_feed_unit_feed",)):
+        edges = (container.get("video_feed_unit_feed") or {}).get("edges") or []
+        if edges and isinstance(edges[0], dict):
+            container_targets.append(edges[0])
+
+    if container_targets:
+        owner = _owner_ref_from_roots(container_targets)
+        if owner is not None:
+            return owner
+
+    # 3. General SSR HTML or Story/Reels fallback
+    return _owner_ref_from_roots(objs)
+
+
+def _owner_ref_from_roots(roots: Sequence[Any]) -> OwnerRef | None:
+    """Extract the most complete OwnerRef (id + name/url) across candidate nodes."""
+    best: OwnerRef | None = None
+    best_score = -1
+
+    for node in iter_dicts(roots, exclude_keys=frozenset({"attached_story", "viewer"})):
+        candidates: list[dict[str, Any]] = []
+        actors = node.get("actors")
+        if isinstance(actors, list):
+            for actor in actors:
+                if isinstance(actor, dict):
+                    candidates.append(actor)
+        for key in ("owner", "owning_profile"):
+            sub = node.get(key)
+            if isinstance(sub, dict):
+                candidates.append(sub)
+
+        for cand in candidates:
+            oid = _as_str(cand.get("id"))
+            if not oid:
+                continue
+            name = _as_str(cand.get("name"))
+            url = _as_str(cand.get("url") or cand.get("profile_url"))
+            score = 1 + (2 if name else 0) + (3 if url else 0)
+            if score > best_score:
+                best_score = score
+                resolved_url = url or (f"https://www.facebook.com/profile.php?id={oid}" if oid.isdigit() else None)
+                best = OwnerRef(id=oid, name=name, url=resolved_url)
+                if best_score >= 6:
+                    return best
+
+    return best
+
+
+def parse_photos_page(
+    payload: PayloadInput,
+    *,
+    diagnostics_dir: Path | None = DEFAULT_DIAGNOSTICS_DIR,
+) -> tuple[list[Photo], PageInfo]:
     """Parse Photos grid and tile payloads into (list[Photo], PageInfo)."""
     objs = _ensure_objects(payload)
     page_info = extract_page_info(objs, prefer_keys=("pageItems", "profile_tile_sections"))
@@ -1047,6 +1357,9 @@ def parse_photos_page(payload: PayloadInput) -> tuple[list[Photo], PageInfo]:
         photo = _photo_from_nodes(photo_node, wrapper=None, default_owner_id=default_owner_id)
         if photo is not None and photo.id not in photos_by_id:
             photos_by_id[photo.id] = photo
+
+    if not photos_by_id:
+        write_zero_item_diagnostic("parse_photos_page", objs, diagnostics_dir=diagnostics_dir)
 
     return list(photos_by_id.values()), page_info
 
@@ -1104,6 +1417,8 @@ def _merge_posts(base: Post, incoming: Post) -> Post:
     merged.image_urls = merged_images
     merged.video_urls = merged_videos
     merged.media = merged_media
+    if base.reaction_breakdown or incoming.reaction_breakdown:
+        merged.reaction_breakdown = {**incoming.reaction_breakdown, **base.reaction_breakdown}
     if base.shared_post is not None and incoming.shared_post is not None:
         merged.shared_post = _merge_models(base.shared_post, incoming.shared_post)
     return merged
@@ -1118,5 +1433,7 @@ def _merge_models(base: Any, incoming: Any) -> Any:
         if cur is None and nxt is not None:
             updates[field_name] = nxt
         elif isinstance(cur, list) and not cur and isinstance(nxt, list) and nxt:
+            updates[field_name] = nxt
+        elif isinstance(cur, dict) and not cur and isinstance(nxt, dict) and nxt:
             updates[field_name] = nxt
     return base.model_copy(update=updates) if updates else base
