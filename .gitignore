@@ -29,4 +29,4 @@ htmlcov/
 output/*
 !output/.gitkeep
 *.har
-
+samples/
