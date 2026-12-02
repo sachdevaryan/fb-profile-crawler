@@ -1277,7 +1277,7 @@ def parse_reels_page(
                 play_count_approx=view_count,
                 view_count=view_count,
                 view_count_text=view_text,
-                counts_missing_reason="feedback_chunk_absent",
+                counts_missing_reason="not_in_response",
             )
             existing = videos_by_id.get(vid)
             videos_by_id[vid] = candidate if existing is None else _merge_videos(existing, candidate)
@@ -1379,10 +1379,8 @@ def _extract_reel_video(
     created_at = to_utc_datetime(creation_ts)
     text = _extract_story_message(roots)
     is_reel = default_is_reel or bool(permalink and "/reel/" in permalink)
-    if reaction_count is None and comment_count is None and share_count is None:
-        missing_reason: str | None = "feedback_chunk_absent"
-    elif any(c is None for c in (reaction_count, comment_count, share_count)):
-        missing_reason = "partial_feedback_absent"
+    if reaction_count is None or comment_count is None or share_count is None:
+        missing_reason: str | None = "not_in_response"
     else:
         missing_reason = None
 
@@ -1594,9 +1592,7 @@ def _merge_videos(base: Video, incoming: Video) -> Video:
     r, c, s = merged.reaction_count, merged.comment_count, merged.share_count
     if r is not None and c is not None and s is not None:
         return merged.model_copy(update={"counts_missing_reason": None})
-    if any(x is not None for x in (r, c, s)):
-        return merged.model_copy(update={"counts_missing_reason": "partial_feedback_absent"})
-    return merged
+    return merged.model_copy(update={"counts_missing_reason": "not_in_response"})
 
 
 def _merge_models(base: Any, incoming: Any) -> Any:

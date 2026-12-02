@@ -42,9 +42,9 @@ def merge_payload_dicts(
             if merged.get("counts_missing_reason") is not None:
                 merged["counts_missing_reason"] = None
                 changed = True
-        elif any(x is not None for x in (r, c, s)):
-            if merged.get("counts_missing_reason") != "partial_feedback_absent":
-                merged["counts_missing_reason"] = "partial_feedback_absent"
+        else:
+            if merged.get("counts_missing_reason") != "not_in_response":
+                merged["counts_missing_reason"] = "not_in_response"
                 changed = True
 
     return merged, changed

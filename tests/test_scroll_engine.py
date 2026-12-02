@@ -1127,7 +1127,7 @@ def test_validate_output_checks_duplicates_counts_and_foreign_owners(tmp_path: P
     report_text = report_path.read_text(encoding="utf-8")
     assert "| N/A | N/A |" in report_text
 
-    # Below 90% threshold (e.g. 50% reaction_count on reels) -> FAIL naming the field
+    # Reels counts < 90% -> WARN (exit 0) and recorded under Threshold Warnings
     (pdir / "summary.json").write_text(
         json.dumps({"profile_id": "prof1", "profile_key": "prof1", "counts": {"posts": 2, "reels": 2}}),
         encoding="utf-8",
@@ -1151,12 +1151,24 @@ def test_validate_output_checks_duplicates_counts_and_foreign_owners(tmp_path: P
         + "\n",
         encoding="utf-8",
     )
+    warn_report = tmp_path / "WARN_VALIDATION.md"
+    assert validate_output_main([str(pdir), "--report", str(warn_report)]) == 0
+    warn_text = warn_report.read_text(encoding="utf-8")
+    assert "## Threshold Warnings" in warn_text
+    assert "reels.reaction_count" in warn_text
+    assert "reels.comment_count" in warn_text
+    assert "reels.share_count" in warn_text
+
+    # Non-exempt required field (e.g. reels.duration < 90%) -> FAIL naming the field
+    (pdir / "reels.jsonl").write_text(
+        (pdir / "reels.jsonl").read_text(encoding="utf-8").replace('"duration_ms": 12000', '"duration_ms": null'),
+        encoding="utf-8",
+    )
     fail_report = tmp_path / "FAIL_VALIDATION.md"
     assert validate_output_main([str(pdir), "--report", str(fail_report)]) != 0
     fail_text = fail_report.read_text(encoding="utf-8")
-    assert "reels.reaction_count" in fail_text
-    assert "reels.comment_count" in fail_text
-    assert "reels.share_count" in fail_text
+    assert "## Threshold Failures" in fail_text
+    assert "reels.duration" in fail_text
 
     # Foreign owner -> non-zero
     (pdir / "summary.json").write_text(
@@ -1709,7 +1721,7 @@ def test_two_batch_reels_appsection_and_reelsrenderer_correlates_all_feedback_an
         assert len(s_vids) == 10
         assert all(v.reaction_count is not None and v.comment_count is not None and v.share_count is not None for v in s_vids)
 
-    # Truly absent feedback sets counts_missing_reason and never stores 0
+    # Truly absent feedback sets counts_missing_reason='not_in_response' and never stores 0
     absent_vids, _ = parse_reels_page(
         [{"data": {"node": {"aggregated_fb_shorts": {"edges": [app_section_edges[0]], "page_info": {"has_next_page": False}}}}}],
         diagnostics_dir=None,
@@ -1718,7 +1730,7 @@ def test_two_batch_reels_appsection_and_reelsrenderer_correlates_all_feedback_an
     assert absent_vids[0].reaction_count is None
     assert absent_vids[0].comment_count is None
     assert absent_vids[0].share_count is None
-    assert absent_vids[0].counts_missing_reason == "feedback_chunk_absent"
+    assert absent_vids[0].counts_missing_reason == "not_in_response"
 
 
 def test_late_chunk_feedback_merges_into_jsonl_json_and_sqlite_without_duplicates(tmp_path: Path) -> None:
@@ -1780,7 +1792,7 @@ def test_late_chunk_feedback_merges_into_jsonl_json_and_sqlite_without_duplicate
                         id="r1",
                         is_reel=True,
                         owner_id="prof1",
-                        counts_missing_reason="feedback_chunk_absent",
+                        counts_missing_reason="not_in_response",
                     )
                 ],
                 page_info=reels_pi_open,
@@ -1864,7 +1876,7 @@ def test_repair_mode_reruns_only_reels_and_merges_without_duplicates(tmp_path: P
     )
     (pdir / "posts.jsonl").write_text(Post(id="p1", owner_id="prof1", text="existing post").model_dump_json() + "\n", encoding="utf-8")
     (pdir / "reels.jsonl").write_text(
-        Video(id="r1", is_reel=True, owner_id="prof1", counts_missing_reason="feedback_chunk_absent").model_dump_json() + "\n",
+        Video(id="r1", is_reel=True, owner_id="prof1", counts_missing_reason="not_in_response").model_dump_json() + "\n",
         encoding="utf-8",
     )
     (pdir / "summary.json").write_text(
@@ -1885,7 +1897,7 @@ def test_repair_mode_reruns_only_reels_and_merges_without_duplicates(tmp_path: P
     store.upsert_profile("prof1", url="https://www.facebook.com/testbrand", name="Test Brand")
     store.upsert_item("prof1", "post", "p1", Post(id="p1", owner_id="prof1", text="existing post"))
     store.mark_section_done("prof1", "posts", stop_reason="END_OF_FEED")
-    store.upsert_item("prof1", "reel", "r1", Video(id="r1", is_reel=True, owner_id="prof1", counts_missing_reason="feedback_chunk_absent"))
+    store.upsert_item("prof1", "reel", "r1", Video(id="r1", is_reel=True, owner_id="prof1", counts_missing_reason="not_in_response"))
     store.mark_section_done("prof1", "reels", stop_reason="END_OF_FEED")
 
     col = FakeCollector()
@@ -1941,3 +1953,104 @@ def test_repair_mode_reruns_only_reels_and_merges_without_duplicates(tmp_path: P
     assert reels_rows[0]["reaction_count"] == 88
     assert reels_rows[0].get("counts_missing_reason") is None
     assert check_consistency_main([str(pdir), "--db", cfg.paths.checkpoint_db]) == 0
+
+
+def test_summary_json_records_count_fill_rate_and_plain_language_gaps(tmp_path: Path) -> None:
+    """summary.json includes per-section count_fill_rate and a plain-language gap entry for missing reel counts."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(cfg.paths.checkpoint_db)
+    col = FakeCollector()
+    col.push(CollectedBatch(source="ssr", profiles=[Profile(id="prof1", name="Test Brand", url="https://www.facebook.com/testbrand")]))
+    page = FakePage(col)
+
+    posts_pi = PageInfo(
+        has_next_page=False,
+        end_cursor="c1",
+        connection_key="timeline_list_feed_units",
+        json_path="timeline_list_feed_units.page_info",
+    )
+    reels_pi = PageInfo(
+        has_next_page=False,
+        end_cursor="rc1",
+        connection_key="aggregated_fb_shorts",
+        json_path="aggregated_fb_shorts.page_info",
+    )
+    col.scroll_script = [
+        [
+            CollectedBatch(
+                source="graphql",
+                posts=[Post(id="p1", owner_id="prof1", reaction_count=5, comment_count=1, share_count=0)],
+                page_info=posts_pi,
+                page_infos=[posts_pi],
+            )
+        ],
+        [],
+        [],
+    ]
+    page.route_scripts["/reels"] = [
+        [
+            CollectedBatch(
+                source="graphql",
+                videos=[
+                    Video(id="r1", is_reel=True, owner_id="prof1", reaction_count=10, comment_count=2, share_count=1),
+                    Video(id="r2", is_reel=True, owner_id="prof1", counts_missing_reason="not_in_response"),
+                ],
+                page_info=reels_pi,
+                page_infos=[reels_pi],
+            )
+        ],
+        [],
+        [],
+    ]
+    page.reload_scripts = [
+        [
+            [CollectedBatch(source="graphql", posts=[Post(id="p1", owner_id="prof1")], page_info=posts_pi, page_infos=[posts_pi])],
+            [],
+        ],
+        [
+            [CollectedBatch(source="graphql", videos=[Video(id="r1", is_reel=True), Video(id="r2", is_reel=True)], page_info=reels_pi, page_infos=[reels_pi])],
+            [],
+        ],
+    ]
+    hum = _OneBatchPerScrollHumanizer(cfg, col)
+    session = FakeSession(page, col, cfg)
+
+    async def noop_sleep(_: float) -> None:
+        return None
+
+    try:
+        exit_code, summaries = asyncio.run(
+            run_crawl(
+                ["https://www.facebook.com/testbrand"],
+                cfg,
+                session=session,
+                checkpoint=store,
+                humanizer=hum,
+                end_confirm_scrolls=2,
+                wait_timeout=0.01,
+                sleep_fn=noop_sleep,
+            )
+        )
+    finally:
+        store.close()
+
+    assert exit_code == 0
+    summary = summaries[0]
+    assert summary["count_fill_rate"]["posts"]["reaction_count"] == 1.0
+    assert summary["count_fill_rate"]["reels"] == {
+        "total": 2,
+        "reaction_count": 0.5,
+        "comment_count": 0.5,
+        "share_count": 0.5,
+    }
+    assert any("reels: incomplete engagement counts" in g and "not_in_response" in g and "--repair" in g for g in summary["gaps"])
+
+
+def test_verify_all_rejects_skipped_tests_and_unsupported_async() -> None:
+    """verify_all fails if any pytest test was skipped or async def emitted unsupported warning."""
+    from scripts.verify_all import pytest_output_has_disallowed_skip_or_async
+
+    assert pytest_output_has_disallowed_skip_or_async("63 passed in 2.10s", 0) is None
+    assert pytest_output_has_disallowed_skip_or_async("62 passed, 1 skipped in 2.10s", 0) is not None
+    assert pytest_output_has_disallowed_skip_or_async("PytestWarning: async def functions are not natively supported and have been skipped", 0) is not None
+    assert pytest_output_has_disallowed_skip_or_async("1 failed", 1) is not None

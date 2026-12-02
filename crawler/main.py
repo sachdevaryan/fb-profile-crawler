@@ -112,6 +112,32 @@ def _fallback_section_dict(
     }
 
 
+def _compute_count_fill_rate(jsonl_path: Path) -> dict[str, Any]:
+    """Read section JSONL and compute fill fractions for reaction, comment, and share counts."""
+    if not jsonl_path.exists():
+        return {"total": 0, "reaction_count": None, "comment_count": None, "share_count": None}
+    rows: list[dict[str, Any]] = []
+    for raw in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    n = len(rows)
+    if n == 0:
+        return {"total": 0, "reaction_count": None, "comment_count": None, "share_count": None}
+    return {
+        "total": n,
+        "reaction_count": round(sum(1 for r in rows if r.get("reaction_count") is not None) / n, 4),
+        "comment_count": round(sum(1 for r in rows if r.get("comment_count") is not None) / n, 4),
+        "share_count": round(sum(1 for r in rows if r.get("share_count") is not None) / n, 4),
+    }
+
+
 def _write_summary(
     *,
     profile_dir: Path,
@@ -141,6 +167,29 @@ def _write_summary(
     if skip_media:
         gaps.append("Media download skipped (--skip-media)")
 
+    posts_fill = _compute_count_fill_rate(profile_dir / "posts.jsonl")
+    reels_fill = _compute_count_fill_rate(profile_dir / "reels.jsonl")
+    count_fill_rate: dict[str, dict[str, Any]] = {
+        "posts": posts_fill,
+        "reels": reels_fill,
+    }
+    for sec_name, fill in count_fill_rate.items():
+        if sec_name in sections and isinstance(sections[sec_name], dict):
+            sections[sec_name]["count_fill_rate"] = fill
+        total_n = int(fill.get("total") or 0)
+        if total_n > 0:
+            missing_parts = [
+                f"{field}={int(round(fill[field] * 100))}%"
+                for field in ("reaction_count", "comment_count", "share_count")
+                if fill.get(field) is not None and float(fill[field]) < 1.0
+            ]
+            if missing_parts:
+                hint = " (run --repair to backfill)" if sec_name == "reels" else ""
+                gaps.append(
+                    f"{sec_name}: incomplete engagement counts ({', '.join(missing_parts)}; "
+                    f"stored null with counts_missing_reason='not_in_response'{hint})"
+                )
+
     summary: dict[str, Any] = {
         "profile_id": profile_id,
         "profile_key": header_res.profile_key,
@@ -153,6 +202,7 @@ def _write_summary(
             "reels": reels_count,
             "about": len(header_res.profile.about),
         },
+        "count_fill_rate": count_fill_rate,
         "stop_reasons": stop_reasons,
         "confirmation_paths": confirmation_paths,
         "sections": sections,

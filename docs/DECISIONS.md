@@ -66,6 +66,15 @@
 
 ---
 
+## Decision: Documented limitation for partial reel engagement counts
+
+- **Date**: 2026-12-02 (Gate 1)
+- **Context**: Even after fixing `AppSectionFeed` edge-index correlation and enabling late-chunk merging, live runs showed Facebook does not consistently deliver deferred `FBReelsFeedbackBar_feedback` counts for every reel item (e.g., ~70% on one profile, 50% on an earlier un-repaired snapshot).
+- **Decision**: Keep missing reel `reaction_count`, `comment_count`, and `share_count` strictly as `null` alongside `counts_missing_reason="not_in_response"` (never `0`), report per-section `count_fill_rate` and plain-language `gaps` in `summary.json`, emit `WARN` (instead of `FAIL`) for reels count fields below 90% in `scripts/validate_output.py` while keeping all other required fields at strict `FAIL`, document the limitation in `docs/KNOWN_LIMITATIONS.md`, and support `--repair` backfilling.
+- **Why**: Distinguishing genuine absent platform payloads (`null` + explicit reason) from zero-count posts preserves data integrity, avoids blocking validation on an upstream platform omission while still failing hard on genuine extractor/crawler regressions, and lets `--repair` backfill missing counts idempotently.
+
+---
+
 ## Decision Template
 
 ### Title

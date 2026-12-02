@@ -49,7 +49,15 @@ POSTS_REQUIRED_FIELDS: tuple[str, ...] = (
     "media_urls",
     "owner",
 )
-REELS_REQUIRED_FIELDS: tuple[str, ...] = FILL_FIELDS
+REELS_REQUIRED_FIELDS: tuple[str, ...] = (
+    "text",
+    "timestamp",
+    "media_urls",
+    "duration",
+    "play_count_raw",
+    "owner",
+)
+REELS_WARN_ONLY_FIELDS: frozenset[str] = frozenset({"reaction_count", "comment_count", "share_count"})
 
 
 @dataclass(frozen=True)
@@ -65,6 +73,7 @@ class SectionStats:
     fill_counts: dict[str, int]
     eligible_counts: dict[str, int]
     threshold_failures: tuple[str, ...] = ()
+    threshold_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -190,6 +199,7 @@ def _validate_section(
     duplicates = tuple(sorted(item_id for item_id, cnt in id_counts.items() if cnt > 1))
     required_fields = POSTS_REQUIRED_FIELDS if section == "posts" else REELS_REQUIRED_FIELDS
     threshold_failures: list[str] = []
+    threshold_warnings: list[str] = []
     if rows:
         for field in required_fields:
             denom = eligible_counts[field]
@@ -200,6 +210,19 @@ def _validate_section(
                 threshold_failures.append(
                     f"{section}.{field} ({fill_counts[field]}/{denom} = {rate * 100:.0f}% < {threshold * 100:.0f}%)"
                 )
+        if section == "reels":
+            for field in FILL_FIELDS:
+                if field not in REELS_WARN_ONLY_FIELDS:
+                    continue
+                denom = eligible_counts[field]
+                if denom <= 0:
+                    continue
+                rate = fill_counts[field] / denom
+                if rate < threshold:
+                    threshold_warnings.append(
+                        f"{section}.{field} ({fill_counts[field]}/{denom} = {rate * 100:.0f}% < {threshold * 100:.0f}% — "
+                        "known limitation: Facebook omits feedback chunks on some reel items; run --repair to backfill)"
+                    )
 
     return SectionStats(
         section=section,
@@ -211,6 +234,7 @@ def _validate_section(
         fill_counts=fill_counts,
         eligible_counts=eligible_counts,
         threshold_failures=tuple(threshold_failures),
+        threshold_warnings=tuple(threshold_warnings),
     )
 
 
@@ -340,6 +364,15 @@ def _write_markdown_report(results: list[ProfileValidation], report_path: Path, 
         lines.extend(["", "## Threshold Failures", ""])
         lines.extend(f"- {failure}" for failure in all_failures)
 
+    all_warnings = [
+        f"{item.profile_name}: {msg}"
+        for item in results
+        for msg in (*item.posts.threshold_warnings, *item.reels.threshold_warnings)
+    ]
+    if all_warnings:
+        lines.extend(["", "## Threshold Warnings", ""])
+        lines.extend(f"- {warn}" for warn in all_warnings)
+
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -406,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     for res in results:
         for failure in (*res.posts.threshold_failures, *res.reels.threshold_failures):
             console.print(f"[red bold]THRESHOLD FAIL[/red bold] ({res.profile_name}): {failure}")
+        for warning in (*res.posts.threshold_warnings, *res.reels.threshold_warnings):
+            console.print(f"[yellow bold]THRESHOLD WARN[/yellow bold] ({res.profile_name}): {warning}")
 
     db_path = resolve_checkpoint_db(args.target, args.db)
     consistency_results: list[ProfileConsistency] = []

@@ -316,6 +316,13 @@ MUTATIONS: tuple[MutationCase, ...] = (
         new_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n                    if False and changed:",
         test_files=("tests/test_scroll_engine.py",),
     ),
+    MutationCase(
+        name="parse_reels_page stores 0 instead of None for missing count",
+        rel_path="crawler/parsers/graphql.py",
+        old_text="    reaction_count: int | None = None\n    comment_count: int | None = None\n    share_count: int | None = None",
+        new_text="    reaction_count: int | None = 0\n    comment_count: int | None = 0\n    share_count: int | None = 0",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
 )
 
 

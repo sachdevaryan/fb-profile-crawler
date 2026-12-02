@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import time
@@ -13,11 +14,22 @@ from rich.table import Table
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 GATES: tuple[tuple[str, list[str]], ...] = (
-    ("pytest", [sys.executable, "-m", "pytest", "-q"]),
+    ("pytest", [sys.executable, "-m", "pytest", "-rs", "-q"]),
     ("mutation_check", [sys.executable, "scripts/mutation_check.py"]),
     ("crosscheck_samples", [sys.executable, "scripts/crosscheck_samples.py"]),
     ("check_repo_safety", [sys.executable, "scripts/check_repo_safety.py"]),
 )
+
+
+def pytest_output_has_disallowed_skip_or_async(output: str, returncode: int) -> str | None:
+    """Return a failure reason if pytest exited non-zero, skipped any test, or warned on async def."""
+    if returncode != 0:
+        return f"pytest exited with code {returncode}"
+    if "async def functions are not natively supported" in output:
+        return "pytest reported unsupported async def warning"
+    if re.search(r"\b\d+\s+skipped\b", output, re.IGNORECASE) or re.search(r"^SKIPPED\b", output, re.MULTILINE):
+        return "pytest skipped one or more tests (skips are forbidden)"
+    return None
 
 
 def _has_output_data() -> bool:
@@ -39,10 +51,23 @@ def main() -> int:
     for name, cmd in GATES:
         console.print(f"\n[bold cyan]>>> Running {name}...[/bold cyan]")
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, cwd=REPO_ROOT)
-        elapsed = time.monotonic() - t0
-        status = "PASS" if proc.returncode == 0 else "FAIL"
-        results.append((name, status, elapsed, proc.returncode))
+        if name == "pytest":
+            proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True)
+            combined = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
+            if combined:
+                print(combined)
+            skip_err = pytest_output_has_disallowed_skip_or_async(combined, proc.returncode)
+            elapsed = time.monotonic() - t0
+            if skip_err:
+                console.print(f"[red bold]pytest gate rejected: {skip_err}[/red bold]")
+                results.append((name, "FAIL", elapsed, proc.returncode or 1))
+            else:
+                results.append((name, "PASS", elapsed, proc.returncode))
+        else:
+            proc = subprocess.run(cmd, cwd=REPO_ROOT)
+            elapsed = time.monotonic() - t0
+            status = "PASS" if proc.returncode == 0 else "FAIL"
+            results.append((name, status, elapsed, proc.returncode))
 
     if _has_output_data():
         console.print("\n[bold cyan]>>> Running validate_output...[/bold cyan]")
