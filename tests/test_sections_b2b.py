@@ -725,3 +725,67 @@ def test_late_merged_progressive_url_triggers_video_download(tmp_path: Path) -> 
     assert vid_rows[0]["local_path"] == "media/videos/v_late.mp4"
     assert (pdir / "media/videos/v_late.mp4").exists()
 
+
+def test_sections_subset_preserves_prior_summary_counts(tmp_path: Path) -> None:
+    """Running --sections photos after posts preserves prior posts count in summary.json."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(cfg.paths.checkpoint_db)
+    col = _FakeCollector()
+    col.push(CollectedBatch(source="ssr", profiles=[Profile(id="prof_sub", name="Sub", url="https://www.facebook.com/sub")]))
+    page = _FakePage(col)
+    posts_pi = PageInfo(has_next_page=False, end_cursor="pc", connection_key="timeline_list_feed_units", json_path="timeline_list_feed_units.page_info")
+    photos_pi = PageInfo(has_next_page=False, end_cursor="phc", connection_key="pageItems", json_path="pageItems.page_info")
+    page.route_scripts["/sub"] = [
+        [CollectedBatch(source="graphql", posts=[Post(id="p1", owner_id="prof_sub", text="hi")], page_info=posts_pi, page_infos=[posts_pi])],
+        [],
+    ]
+    page.route_scripts["/sub/photos"] = [
+        [CollectedBatch(source="graphql", photos=[Photo(id="ph1", owner_id="prof_sub", image_url="https://cdn.example.com/ph1.jpg")], page_info=photos_pi, page_infos=[photos_pi])],
+        [],
+    ]
+    page.reload_scripts = [
+        [[CollectedBatch(source="graphql", posts=[Post(id="p1", owner_id="prof_sub")], page_info=posts_pi, page_infos=[posts_pi])], []],
+        [[CollectedBatch(source="graphql", photos=[Photo(id="ph1", owner_id="prof_sub", image_url="https://cdn.example.com/ph1.jpg")], page_info=photos_pi, page_infos=[photos_pi])], []],
+    ]
+    hum = _ScriptedHumanizer(cfg, col)
+    session = _FakeSession(page, col, cfg)
+
+    try:
+        c1, _ = asyncio.run(
+            run_crawl(
+                ["https://www.facebook.com/sub"],
+                cfg,
+                sections=("posts",),
+                skip_media=True,
+                session=session,
+                checkpoint=store,
+                humanizer=hum,
+                end_confirm_scrolls=2,
+                wait_timeout=0.01,
+                sleep_fn=_noop_sleep,
+            )
+        )
+        assert c1 == 0
+        page.url = "about:blank"
+        col.push(CollectedBatch(source="ssr", profiles=[Profile(id="prof_sub", name="Sub", url="https://www.facebook.com/sub")]))
+        c2, sums2 = asyncio.run(
+            run_crawl(
+                ["https://www.facebook.com/sub"],
+                cfg,
+                sections=("photos",),
+                skip_media=True,
+                session=session,
+                checkpoint=store,
+                humanizer=hum,
+                end_confirm_scrolls=2,
+                wait_timeout=0.01,
+                sleep_fn=_noop_sleep,
+            )
+        )
+    finally:
+        store.close()
+
+    assert c2 == 0
+    assert sums2[0]["counts"]["posts"] == 1
+    assert sums2[0]["counts"]["photos"] == 1
+

@@ -413,7 +413,7 @@ async def crawl_profile(
         "photos": ("photo", crawl_photos, {}),
     }
 
-    if repair:
+    def _preserve_prior_sections(exclude: set[str]) -> None:
         summary_path = profile_dir / "summary.json"
         prior_secs: set[str] = set()
         if summary_path.exists():
@@ -422,12 +422,15 @@ async def crawl_profile(
             except (OSError, json.JSONDecodeError):
                 prior_secs = set()
         for sec_name in ALL_SECTIONS:
-            if sec_name != "reels" and (
+            if sec_name not in exclude and (
                 sec_name in prior_secs
                 or (profile_dir / f"{sec_name}.jsonl").exists()
                 or (profile_dir / f"{sec_name}.json").exists()
             ):
                 _preserve_existing_section(sec_name, section_registry[sec_name][0])
+
+    if repair:
+        _preserve_prior_sections({"reels"})
         section_specs: list[tuple[str, str, Any, dict[str, Any]]] = [
             ("reels", "reel", crawl_reels, {}),
         ]
@@ -469,6 +472,7 @@ async def crawl_profile(
                 checkpoint=checkpoint,
             )
 
+        _preserve_prior_sections(set(selected_sections))
         section_specs = [
             (sec_name, *section_registry[sec_name])
             for sec_name in selected_sections
