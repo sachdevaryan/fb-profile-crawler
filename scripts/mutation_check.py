@@ -128,6 +128,70 @@ MUTATIONS: tuple[MutationCase, ...] = (
         new_text="if False and cooldown.min_s < COOLDOWN_FLOOR_SECONDS:\n        if not allow_fast:",
         test_files=("tests/test_cooldown_guard.py",),
     ),
+    MutationCase(
+        name="ScrollEngine declares END_OF_FEED without confirmation scrolls",
+        rel_path="crawler/sections/engine.py",
+        old_text="if end_confirm_count >= self.end_confirm_scrolls:",
+        new_text="if end_confirm_count >= 1:",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="StallDetector ladder skips RELOAD",
+        rel_path="crawler/blockdetect.py",
+        old_text="ladder.extend([RecoveryAction.RELOAD] * self.config.max_reload_retries)",
+        new_text="ladder.extend([RecoveryAction.RELOAD] * 0)",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine re-saves seen IDs on resume",
+        rel_path="crawler/sections/engine.py",
+        old_text="if item_id in seen_ids:\n                    batch_skipped_seen += 1\n                    continue",
+        new_text="if item_id in seen_ids:\n                    batch_skipped_seen += 1",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine max_items cap off by one",
+        rel_path="crawler/sections/engine.py",
+        old_text=(
+            "            for item in items:\n"
+            "                if self.max_items is not None and len(seen_ids) >= self.max_items:\n"
+            "                    hit_cap = True\n"
+            "                    break\n"
+            "                item_id = str(item.id)\n"
+            "                if item_id in seen_ids:\n"
+            "                    batch_skipped_seen += 1\n"
+            "                    continue\n"
+            "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
+            "                seen_ids.add(item_id)\n"
+            "                fast_forwarding = False\n"
+            "                if inserted:\n"
+            "                    new_saved += 1\n"
+            "                    batch_new += 1\n"
+            "                    if self.on_new_item is not None:\n"
+            "                        self.on_new_item(item)\n"
+            "                if self.max_items is not None and len(seen_ids) >= self.max_items:"
+        ),
+        new_text=(
+            "            for item in items:\n"
+            "                if self.max_items is not None and len(seen_ids) > self.max_items:\n"
+            "                    hit_cap = True\n"
+            "                    break\n"
+            "                item_id = str(item.id)\n"
+            "                if item_id in seen_ids:\n"
+            "                    batch_skipped_seen += 1\n"
+            "                    continue\n"
+            "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
+            "                seen_ids.add(item_id)\n"
+            "                fast_forwarding = False\n"
+            "                if inserted:\n"
+            "                    new_saved += 1\n"
+            "                    batch_new += 1\n"
+            "                    if self.on_new_item is not None:\n"
+            "                        self.on_new_item(item)\n"
+            "                if self.max_items is not None and len(seen_ids) > self.max_items:"
+        ),
+        test_files=("tests/test_scroll_engine.py",),
+    ),
 )
 
 

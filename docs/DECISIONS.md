@@ -48,6 +48,24 @@
 
 ---
 
+## Decision: Resume via fast-forward, not cursor replay
+
+- **Date**: 2026-12-02 (Gate B2a)
+- **Context**: Resuming a half-crawled section by replaying a saved Relay GraphQL `end_cursor` directly via HTTP/fetch risks token/doc_id staleness, missing browser state, or triggering anti-bot anomalies compared to normal Chrome scrolling.
+- **Decision**: On resume (`status != "done"`), reopen the section in Chrome via `page.goto(section_url)` and scroll normally (`ScrollEngine`) while skipping already-seen IDs stored in SQLite (`seen_ids` + `INSERT OR IGNORE`), continuing to save once unseen items arrive. Sections marked `done` are skipped cleanly. The saved `last_cursor` is still persisted in SQLite and `summary.json` for diagnostics.
+- **Why**: Re-opening in Chrome preserves genuine browser behavior and header/session continuity, fast-forward still honors all humanized pacing floors, and SQLite deduplication guarantees zero duplicate records even when Facebook re-serves top items.
+
+---
+
+## Decision: JSONL incremental output
+
+- **Date**: 2026-12-02 (Gate B2a)
+- **Context**: Writing only one monolithic `posts.json` / `reels.json` array at the very end of a long profile scroll risks losing every item captured so far if a checkpoint block, crash, or `Ctrl+C` interrupts the run.
+- **Decision**: Stream every newly saved item immediately to an append-only `.jsonl` file (`posts.jsonl`, `reels.jsonl`) via `JsonlSectionWriter` with per-item flush, then materialize deduplicated `.json` arrays (`posts.json`, `reels.json`) when the section closes or completes.
+- **Why**: Incremental `.jsonl` appends keep memory flat, survive mid-crawl interrupts/blocks with zero data loss, and still give downstream consumers standard `.json` arrays on completion.
+
+---
+
 ## Decision Template
 
 ### Title

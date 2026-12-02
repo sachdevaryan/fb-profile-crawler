@@ -1,2 +1,120 @@
 """Crawler for profile timeline posts and pagination."""
 
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from crawler.checkpoint import CheckpointStore
+from crawler.config import CrawlerConfig
+from crawler.humanize import Humanizer
+from crawler.models import PageInfo, Post
+from crawler.resolver import ProfileTarget, UrlKind
+from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, SectionResult
+from crawler.session import CollectedBatch
+
+
+def posts_section_url(target: ProfileTarget) -> str:
+    """Build the canonical timeline posts URL for a resolved ProfileTarget."""
+    if target.kind == UrlKind.PROFILE_ID and target.profile_id:
+        return f"https://www.facebook.com/profile.php?id={target.profile_id}"
+    if target.slug:
+        return f"https://www.facebook.com/{target.slug}"
+    return target.canonical_url
+
+
+def _extract_posts_from_batches(batches: list[CollectedBatch]) -> tuple[list[Post], PageInfo]:
+    """Merge Post items and choose the most recent PageInfo across batches."""
+    posts_by_id: dict[str, Post] = {}
+    latest_pi = PageInfo()
+    for batch in batches:
+        for post in batch.posts:
+            posts_by_id[post.id] = post
+        if batch.page_info.end_cursor is not None or batch.page_info.has_next_page or batch.posts:
+            latest_pi = batch.page_info
+    return list(posts_by_id.values()), latest_pi
+
+
+async def crawl_posts(
+    target: ProfileTarget,
+    profile_id: str,
+    session: Any,
+    checkpoint: CheckpointStore,
+    *,
+    profile_dir: Path,
+    config: CrawlerConfig,
+    humanizer: Humanizer,
+    max_items: int | None = None,
+    resume: bool = True,
+    initial_batches: list[CollectedBatch] | None = None,
+    end_confirm_scrolls: int = 2,
+    wait_timeout: float = 4.0,
+    sleep_fn: Any = asyncio.sleep,
+) -> SectionResult:
+    """Navigate to the profile timeline and crawl posts incrementally via ScrollEngine."""
+    section_url = posts_section_url(target)
+    writer = JsonlSectionWriter(profile_dir / "posts.jsonl", profile_dir / "posts.json")
+
+    try:
+        resume_state = checkpoint.get_resume_state(profile_id, "posts")
+        if resume and resume_state is not None and resume_state.status == "done":
+            engine = ScrollEngine(
+                page=session.page,
+                collector=session.collector,
+                checkpoint=checkpoint,
+                profile_id=profile_id,
+                section_name="posts",
+                item_type="post",
+                section_url=section_url,
+                extract_items=_extract_posts_from_batches,
+                humanizer=humanizer,
+                stall_config=config.stall,
+                max_items=max_items,
+                max_scrolls=config.limits.max_scrolls_per_section,
+                end_confirm_scrolls=end_confirm_scrolls,
+                on_new_item=writer.append,
+                resume=True,
+                wait_timeout=wait_timeout,
+                sleep_fn=sleep_fn,
+            )
+            result = await engine.run()
+            writer.finalize_json_array()
+            return result
+
+        # Re-seed any initial post batches captured on landing if already on timeline URL
+        current_url = str(getattr(session.page, "url", "") or "").rstrip("/")
+        if initial_batches and current_url == section_url.rstrip("/"):
+            for batch in initial_batches:
+                if batch.posts:
+                    await session.collector.queue.put(batch)
+        elif current_url != section_url.rstrip("/"):
+            session.collector.drain()
+            await session.page.goto(section_url, wait_until="domcontentloaded")
+            for b in await session.collector.wait_for_new(timeout=wait_timeout):
+                await session.collector.queue.put(b)
+
+        engine = ScrollEngine(
+            page=session.page,
+            collector=session.collector,
+            checkpoint=checkpoint,
+            profile_id=profile_id,
+            section_name="posts",
+            item_type="post",
+            section_url=section_url,
+            extract_items=_extract_posts_from_batches,
+            humanizer=humanizer,
+            stall_config=config.stall,
+            max_items=max_items,
+            max_scrolls=config.limits.max_scrolls_per_section,
+            end_confirm_scrolls=end_confirm_scrolls,
+            on_new_item=writer.append,
+            resume=resume,
+            wait_timeout=wait_timeout,
+            sleep_fn=sleep_fn,
+        )
+        result = await engine.run()
+        writer.finalize_json_array()
+        return result
+    finally:
+        writer.close()
