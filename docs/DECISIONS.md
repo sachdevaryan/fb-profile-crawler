@@ -102,6 +102,15 @@
 
 ---
 
+## Decision: Draft README architecture before UI & final full crawl
+
+- **Date**: 2026-12-03 (Gate 5)
+- **Context**: All crawler modules, media downloader, batch orchestration, and validation scripts are complete and verified offline; the read-only Dashboard UI (Gate 7) and final 8-profile full crawl remain.
+- **Decision**: Publish the full `README.md` covering setup, Mermaid architecture, CLI/batch usage, output schema, design decisions, anti-detection, resume/repair, scaling, and known limitations now, while explicitly marking full 8-profile live batch numbers as pending until the final full crawl completes.
+- **Why**: Keeps documentation synchronized with code before building the UI and allows a single clean finalization pass once full-crawl metrics land.
+
+---
+
 ## Decision Template
 
 ### Title
