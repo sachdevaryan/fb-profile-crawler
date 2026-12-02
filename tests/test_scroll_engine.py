@@ -26,7 +26,8 @@ from crawler.main import run_crawl
 from crawler.models import PageInfo, Post, Profile, Video
 from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, StopReason, select_scoped_page_info
 from crawler.sections.header import crawl_header
-from crawler.session import CollectedBatch, ResponseCollector
+from crawler.session import CollectedBatch, ResponseCollector, open_session
+from scripts.check_consistency import main as check_consistency_main
 from scripts.validate_output import main as validate_output_main
 
 
@@ -655,6 +656,14 @@ def test_max_items_cap_enforced_exactly(tmp_path: Path) -> None:
     assert res.total_items == 3
     assert len(saved_ids) == 3
     assert saved_ids == ["p1", "p2", "p3"]
+    cap_store = CheckpointStore(tmp_path / "cap.sqlite")
+    try:
+        cap_state = cap_store.get_resume_state("prof1", "posts")
+        assert cap_state is not None
+        assert cap_state.status == "capped"
+        assert cap_state.stop_reason == "CAP"
+    finally:
+        cap_store.close()
 
 
 def test_main_end_to_end_offline_outputs_and_summary(tmp_path: Path) -> None:
@@ -754,6 +763,7 @@ def test_main_end_to_end_offline_outputs_and_summary(tmp_path: Path) -> None:
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert summary["counts"] == {"posts": 2, "reels": 2, "about": 0}
     assert summary["stop_reasons"] == {"posts": "END_OF_FEED", "reels": "END_OF_FEED"}
+    assert summary["confirmation_paths"] == {"posts": "reload_fast_forward", "reels": "reload_fast_forward"}
     assert summary["expected_vs_captured"]["followers"]["captured"] == 500
     assert len(json.loads((out_dir / "posts.json").read_text(encoding="utf-8"))) == 2
     assert len(json.loads((out_dir / "reels.json").read_text(encoding="utf-8"))) == 2
@@ -1051,7 +1061,7 @@ def test_header_log_sanitizes_control_chars_and_logs_clean_source(tmp_path: Path
 
     assert res.source == "ssr+graphql"
     header_logs = [rec.message for rec in caplog.records if ":header]" in rec.message]
-    assert any("name=Test Brand source=ssr+graphql" in msg for msg in header_logs)
+    assert any("source=ssr+graphql availability=OK name='Test Brand'" in msg for msg in header_logs)
     assert all("source=  =" not in msg for msg in header_logs)
 
 
@@ -1092,3 +1102,364 @@ def test_validate_output_checks_duplicates_counts_and_foreign_owners(tmp_path: P
     # Count mismatch -> non-zero
     (pdir / "posts.jsonl").write_text("", encoding="utf-8")
     assert validate_output_main([str(pdir), "--no-report"]) != 0
+
+
+def test_confirmation_reload_early_has_next_true_does_not_retract_and_ends_on_has_next_false(
+    tmp_path: Path, caplog: Any
+) -> None:
+    """Reload pass receiving early-page has_next=True without unseen IDs must NOT retract and ends END_OF_FEED."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(tmp_path / "reload_early.sqlite")
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+
+    col = FakeCollector()
+    col.scroll_script = [
+        [_post_batch(["p1", "p2"], has_next_page=False, end_cursor="c1")],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    ]
+    page = FakePage(col)
+    page.reload_scripts = [
+        [
+            [_post_batch(["p1"], has_next_page=True, end_cursor="c_early")],
+            [_post_batch(["p2"], has_next_page=True, end_cursor="c_mid")],
+            [_post_batch([], has_next_page=False, end_cursor="c1")],
+        ]
+    ]
+    eng = ScrollEngine(
+        page=page,
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col),
+        stall_config=cfg.stall,
+        end_confirm_scrolls=6,
+        end_confirm_reload="always",
+        accepted_connections=("timeline_list_feed_units",),
+        wait_timeout=0.01,
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            res = asyncio.run(eng.run())
+    finally:
+        store.close()
+
+    assert res.stop_reason == StopReason.END_OF_FEED
+    assert res.total_items == 2
+    assert res.confirmation_path == "reload_fast_forward"
+    assert page.reloads == 1
+    assert not any("end signal retracted" in rec.message for rec in caplog.records)
+
+
+def test_end_confirm_reload_auto_uses_jiggle_above_200_and_records_summary(tmp_path: Path, caplog: Any) -> None:
+    """end_confirm_reload=auto uses scroll_jiggle when total_items > 200 and records path in summary.json."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(cfg.paths.checkpoint_db)
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+    for idx in range(201):
+        store.upsert_item("prof1", "post", f"seed_{idx}", Post(id=f"seed_{idx}", text="x"))
+
+    col = FakeCollector()
+    col.scroll_script = [
+        [_post_batch(["p_last"], has_next_page=False, end_cursor="c_last")],
+        [],
+        [],
+    ]
+    actions: list[str] = []
+    page = FakePage(col, on_action=actions.append)
+    eng = ScrollEngine(
+        page=page,
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col),
+        stall_config=cfg.stall,
+        end_confirm_scrolls=2,
+        end_confirm_reload="auto",
+        end_confirm_reload_max_items=200,
+        accepted_connections=("timeline_list_feed_units",),
+        wait_timeout=0.01,
+    )
+    try:
+        res = asyncio.run(eng.run())
+    finally:
+        store.close()
+
+    assert res.stop_reason == StopReason.END_OF_FEED
+    assert res.confirmation_path == "scroll_jiggle"
+    assert page.reloads == 0
+    assert "jiggle" in actions
+
+
+def test_cap_stopped_section_resumes_and_continues_with_larger_or_no_cap(tmp_path: Path) -> None:
+    """CAP never marks section permanently done; --resume with larger or removed cap continues crawling."""
+    cfg = _make_config(tmp_path)
+    db_path = tmp_path / "cap_resume.sqlite"
+    jsonl_path = tmp_path / "posts.jsonl"
+    json_path = tmp_path / "posts.json"
+
+    # Pass 1: hit max_items=2 -> CAP
+    store1 = CheckpointStore(db_path)
+    store1.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+    writer1 = JsonlSectionWriter(jsonl_path, json_path)
+    col1 = FakeCollector()
+    col1.scroll_script = [[_post_batch(["p1", "p2", "p3"], has_next_page=True, end_cursor="c1")]]
+    eng1 = ScrollEngine(
+        page=FakePage(col1),
+        collector=col1,
+        checkpoint=store1,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col1),
+        stall_config=cfg.stall,
+        max_items=2,
+        on_new_item=writer1.append,
+        accepted_connections=("timeline_list_feed_units",),
+        wait_timeout=0.01,
+    )
+    try:
+        res1 = asyncio.run(eng1.run())
+        writer1.finalize_json_array()
+        state1 = store1.get_resume_state("prof1", "posts")
+    finally:
+        writer1.close()
+        store1.close()
+
+    assert res1.stop_reason == StopReason.CAP
+    assert res1.total_items == 2
+    assert state1 is not None and state1.status == "capped"
+
+    # Pass 2: resume with no cap -> continues past p1,p2 and completes END_OF_FEED
+    store2 = CheckpointStore(db_path)
+    writer2 = JsonlSectionWriter(jsonl_path, json_path)
+    col2 = FakeCollector()
+    col2.scroll_script = [
+        [_post_batch(["p1", "p2"], has_next_page=True, end_cursor="c1")],
+        [_post_batch(["p3", "p4"], has_next_page=False, end_cursor="c2")],
+        [],
+        [],
+    ]
+    page2 = FakePage(col2)
+    page2.reload_scripts = [[[_post_batch(["p1", "p2", "p3", "p4"], has_next_page=False, end_cursor="c2")], []]]
+    eng2 = ScrollEngine(
+        page=page2,
+        collector=col2,
+        checkpoint=store2,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col2),
+        stall_config=cfg.stall,
+        max_items=None,
+        end_confirm_scrolls=2,
+        on_new_item=writer2.append,
+        accepted_connections=("timeline_list_feed_units",),
+        resume=True,
+        wait_timeout=0.01,
+    )
+    try:
+        res2 = asyncio.run(eng2.run())
+        writer2.finalize_json_array()
+        final_ids = sorted(i["id"] for i in store2.get_items("prof1", "post"))
+        state2 = store2.get_resume_state("prof1", "posts")
+    finally:
+        writer2.close()
+        store2.close()
+
+    assert res2.skipped_done is False
+    assert res2.stop_reason == StopReason.END_OF_FEED
+    assert res2.new_items == 2
+    assert res2.total_items == 4
+    assert final_ids == ["p1", "p2", "p3", "p4"]
+    assert state2 is not None and state2.status == "done" and state2.stop_reason == "END_OF_FEED"
+
+
+def test_save_order_jsonl_before_sqlite_and_check_consistency_cli(tmp_path: Path) -> None:
+    """Items write to JSONL BEFORE SQLite mark seen; mid-batch abort leaves SQLite <= JSONL; check_consistency detects mismatches."""
+    cfg = _make_config(tmp_path)
+    pdir = tmp_path / "prof1"
+    pdir.mkdir()
+    db_path = tmp_path / "checkpoints.sqlite"
+    store = CheckpointStore(db_path)
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+    writer = JsonlSectionWriter(pdir / "posts.jsonl", pdir / "posts.json")
+
+    events: list[tuple[str, str]] = []
+    orig_upsert = store.upsert_item
+    orig_append = writer.append
+
+    def spy_append(item: Any) -> None:
+        events.append(("jsonl", str(item.id)))
+        if str(item.id) == "p_fail":
+            raise RuntimeError("simulated disk error before sqlite")
+        orig_append(item)
+
+    def spy_upsert(pid: str, itype: str, iid: str, model: Any) -> bool:
+        events.append(("sqlite", iid))
+        return orig_upsert(pid, itype, iid, model)
+
+    store.upsert_item = spy_upsert  # type: ignore[method-assign]
+
+    col = FakeCollector()
+    col.scroll_script = [[_post_batch(["p1", "p_fail"], has_next_page=False, end_cursor="c1")]]
+    eng = ScrollEngine(
+        page=FakePage(col),
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col),
+        stall_config=cfg.stall,
+        on_new_item=spy_append,
+        wait_timeout=0.01,
+    )
+    raised_err = False
+    try:
+        try:
+            asyncio.run(eng.run())
+        except RuntimeError:
+            raised_err = True
+        sqlite_ids = store.get_seen_ids("prof1", "post")
+    finally:
+        writer.close()
+        store.close()
+
+    assert raised_err
+    assert events == [("jsonl", "p1"), ("sqlite", "p1"), ("jsonl", "p_fail")]
+    assert sqlite_ids == {"p1"}
+    jsonl_ids = {json.loads(line)["id"] for line in (pdir / "posts.jsonl").read_text(encoding="utf-8").splitlines() if line}
+    assert jsonl_ids == {"p1"}
+
+    # check_consistency passes when matched, fails non-zero when an item is missing either side
+    (pdir / "summary.json").write_text(
+        json.dumps({"profile_id": "prof1", "counts": {"posts": 1, "reels": 0}}),
+        encoding="utf-8",
+    )
+    assert check_consistency_main([str(pdir), "--db", str(db_path)]) == 0
+    (pdir / "posts.jsonl").write_text("", encoding="utf-8")
+    assert check_consistency_main([str(pdir), "--db", str(db_path)]) != 0
+
+
+def test_long_fast_forward_with_seen_items_and_responses_never_escalates_stall(
+    tmp_path: Path, caplog: Any
+) -> None:
+    """Long fast-forward receiving seen items and/or collector responses never triggers stall retries/RELOAD."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(tmp_path / "long_ff.sqlite")
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+    for idx in range(1, 21):
+        store.upsert_item("prof1", "post", f"p{idx}", Post(id=f"p{idx}", text=f"t{idx}"))
+
+    col = FakeCollector()
+    col.scroll_script = [
+        *[[_post_batch([f"p{i}", f"p{i+1}"], has_next_page=True, end_cursor=f"c{i}")] for i in range(1, 21, 2)],
+        [_post_batch([], has_next_page=True, end_cursor="c_empty_resp1")],
+        [_post_batch([], has_next_page=True, end_cursor="c_empty_resp2")],
+        [_post_batch(["p21"], has_next_page=False, end_cursor="c_end")],
+        [],
+        [],
+    ]
+    page = FakePage(col)
+    page.reload_scripts = [[[_post_batch([f"p{i}" for i in range(1, 22)], has_next_page=False, end_cursor="c_end")], []]]
+
+    eng = ScrollEngine(
+        page=page,
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col),
+        stall_config=StallConfig(
+            max_stagnant_scrolls=2,
+            max_wait_retries=1,
+            max_jiggle_retries=1,
+            max_reload_retries=1,
+            max_renavigate_retries=1,
+        ),
+        end_confirm_scrolls=2,
+        accepted_connections=("timeline_list_feed_units",),
+        wait_timeout=0.01,
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            res = asyncio.run(eng.run())
+    finally:
+        store.close()
+
+    assert res.stop_reason == StopReason.END_OF_FEED
+    assert res.total_items == 21
+    # Only the terminal END_OF_FEED confirmation reload happened; 0 stall reloads!
+    assert page.reloads == 1
+    assert page.gotos == []
+    assert any("Fast-forward: passed=20/20 known seen items" in rec.message for rec in caplog.records)
+
+
+def test_open_session_passes_handle_sigint_false_and_ignores_close_error(tmp_path: Path, monkeypatch: Any) -> None:
+    """open_session sets handle_sigint=False and tolerates PlaywrightError on context.close() without traceback."""
+    from playwright.async_api import Error as PlaywrightError
+
+    recorded_kwargs: dict[str, Any] = {}
+
+    class DummyPage:
+        def set_default_navigation_timeout(self, ms: int) -> None:
+            _ = ms
+
+    class DummyContext:
+        pages = [DummyPage()]
+
+        def on(self, event: str, handler: Any) -> None:
+            _ = (event, handler)
+
+        async def close(self) -> None:
+            raise PlaywrightError("Target page, context or browser has been closed")
+
+    class DummyChromium:
+        async def launch_persistent_context(self, **kwargs: Any) -> DummyContext:
+            recorded_kwargs.update(kwargs)
+            return DummyContext()
+
+    class DummyPlaywright:
+        chromium = DummyChromium()
+
+    class DummyCM:
+        async def __aenter__(self) -> DummyPlaywright:
+            return DummyPlaywright()
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    import crawler.session as sess_mod
+
+    monkeypatch.setattr(sess_mod, "async_playwright", lambda: DummyCM())
+    cfg = _make_config(tmp_path)
+    cfg.paths.auth_dir = str(tmp_path / "auth")
+
+    async def exercise() -> None:
+        async with open_session(cfg) as s:
+            assert s.page is not None
+
+    asyncio.run(exercise())
+    assert recorded_kwargs.get("handle_sigint") is False

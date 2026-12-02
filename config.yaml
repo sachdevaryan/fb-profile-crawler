@@ -32,6 +32,8 @@ limits:
   daily_action_budget: 2500
   max_scrolls_per_section: 400
   end_confirm_scrolls: 6
+  end_confirm_reload: auto
+  end_confirm_reload_max_items: 200
   media_concurrency: 3
 
 paths:

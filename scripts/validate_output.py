@@ -15,6 +15,15 @@ from rich.console import Console
 from rich.table import Table
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.check_consistency import (
+    ProfileConsistency,
+    check_profile_consistency,
+    print_consistency_table,
+    resolve_checkpoint_db,
+)
 DEFAULT_REPORT_PATH = REPO_ROOT / "docs" / "OUTPUT_VALIDATION.md"
 
 FILL_FIELDS: tuple[str, ...] = (
@@ -268,6 +277,7 @@ def _write_markdown_report(results: list[ProfileValidation], report_path: Path) 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate crawled profile JSONL and summary.json files.")
     parser.add_argument("target", nargs="?", type=Path, default=Path("output"), help="Profile dir or output root")
+    parser.add_argument("--db", type=Path, default=None, help="Optional checkpoints SQLite DB path")
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
     parser.add_argument("--no-report", action="store_true", help="Do not write Markdown report")
     args = parser.parse_args(argv)
@@ -319,11 +329,18 @@ def main(argv: list[str] | None = None) -> int:
             )
     console.print(fill_table)
 
+    db_path = resolve_checkpoint_db(args.target, args.db)
+    consistency_results: list[ProfileConsistency] = []
+    if db_path is not None:
+        consistency_results = [check_profile_consistency(pdir, db_path) for pdir in profile_dirs]
+        print_consistency_table(consistency_results, console=console)
+
     if not args.no_report:
         _write_markdown_report(results, args.report)
         console.print(f"Wrote {args.report}")
 
-    return 0 if all(res.passed for res in results) else 1
+    all_ok = all(res.passed for res in results) and all(c.passed for c in consistency_results)
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

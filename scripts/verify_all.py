@@ -51,9 +51,22 @@ def main() -> int:
         elapsed = time.monotonic() - t0
         status = "PASS" if proc.returncode == 0 else "FAIL"
         results.append(("validate_output", status, elapsed, proc.returncode))
+
+        db_exists = (REPO_ROOT / "output" / "checkpoints.sqlite").exists()
+        if db_exists:
+            console.print("\n[bold cyan]>>> Running check_consistency...[/bold cyan]")
+            t0 = time.monotonic()
+            proc_cons = subprocess.run([sys.executable, "scripts/check_consistency.py", "output"], cwd=REPO_ROOT)
+            elapsed_cons = time.monotonic() - t0
+            status_cons = "PASS" if proc_cons.returncode == 0 else "FAIL"
+            results.append(("check_consistency", status_cons, elapsed_cons, proc_cons.returncode))
+        else:
+            console.print("\n[yellow]>>> Skipping check_consistency (no checkpoints.sqlite in output/).[/yellow]")
+            results.append(("check_consistency", "SKIP", 0.0, 0))
     else:
         console.print("\n[yellow]>>> Skipping validate_output (no profile data in output/).[/yellow]")
         results.append(("validate_output", "SKIP", 0.0, 0))
+        results.append(("check_consistency", "SKIP", 0.0, 0))
 
     console.print("")
     table = Table(title="Offline Verification Summary")

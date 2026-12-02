@@ -145,8 +145,8 @@ MUTATIONS: tuple[MutationCase, ...] = (
     MutationCase(
         name="ScrollEngine re-saves seen IDs on resume",
         rel_path="crawler/sections/engine.py",
-        old_text="if item_id in seen_ids:\n                    batch_skipped_seen += 1\n                    continue",
-        new_text="if item_id in seen_ids:\n                    batch_skipped_seen += 1",
+        old_text="if item_id in seen_ids:\n                    ff_passed_ids.add(item_id)\n                    batch_skipped_seen += 1\n                    continue",
+        new_text="if item_id in seen_ids:\n                    ff_passed_ids.add(item_id)\n                    batch_skipped_seen += 1",
         test_files=("tests/test_scroll_engine.py",),
     ),
     MutationCase(
@@ -159,16 +159,16 @@ MUTATIONS: tuple[MutationCase, ...] = (
             "                    break\n"
             "                item_id = str(item.id)\n"
             "                if item_id in seen_ids:\n"
+            "                    ff_passed_ids.add(item_id)\n"
             "                    batch_skipped_seen += 1\n"
             "                    continue\n"
+            "                if self.on_new_item is not None:\n"
+            "                    self.on_new_item(item)\n"
             "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
             "                seen_ids.add(item_id)\n"
-            "                fast_forwarding = False\n"
             "                if inserted:\n"
             "                    new_saved += 1\n"
             "                    batch_new += 1\n"
-            "                    if self.on_new_item is not None:\n"
-            "                        self.on_new_item(item)\n"
             "                if self.max_items is not None and len(seen_ids) >= self.max_items:"
         ),
         new_text=(
@@ -178,16 +178,16 @@ MUTATIONS: tuple[MutationCase, ...] = (
             "                    break\n"
             "                item_id = str(item.id)\n"
             "                if item_id in seen_ids:\n"
+            "                    ff_passed_ids.add(item_id)\n"
             "                    batch_skipped_seen += 1\n"
             "                    continue\n"
+            "                if self.on_new_item is not None:\n"
+            "                    self.on_new_item(item)\n"
             "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
             "                seen_ids.add(item_id)\n"
-            "                fast_forwarding = False\n"
             "                if inserted:\n"
             "                    new_saved += 1\n"
             "                    batch_new += 1\n"
-            "                    if self.on_new_item is not None:\n"
-            "                        self.on_new_item(item)\n"
             "                if self.max_items is not None and len(seen_ids) > self.max_items:"
         ),
         test_files=("tests/test_scroll_engine.py",),
@@ -214,15 +214,62 @@ MUTATIONS: tuple[MutationCase, ...] = (
         name="ScrollEngine skips END_OF_FEED confirmation pass",
         rel_path="crawler/sections/engine.py",
         old_text=(
-            "                            confirmed_eof, confirm_cap = await self._run_confirmation_pass(\n"
-            "                                consume_fn=consume,\n"
-            "                                stall_detector=stall_detector,\n"
-            "                                seen_ids=seen_ids,\n"
-            "                                get_cursor=lambda: last_cursor,\n"
-            "                                previous_scrolls=scrolls,\n"
-            "                            )"
+            "                                confirmed_eof, confirm_cap = await self._run_confirmation_pass(\n"
+            "                                    consume_fn=lambda b: consume(b, allow_retract_on_has_next=False),\n"
+            "                                    stall_detector=stall_detector,\n"
+            "                                    get_cursor=lambda: last_cursor,\n"
+            "                                    previous_scrolls=scrolls,\n"
+            "                                )"
         ),
-        new_text="                            confirmed_eof, confirm_cap = True, False",
+        new_text="                                confirmed_eof, confirm_cap = True, False",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine confirmation pass retracts on has_next=True",
+        rel_path="crawler/sections/engine.py",
+        old_text="if scoped_pi.has_next_page:\n                    if allow_retract_on_has_next:",
+        new_text="if scoped_pi.has_next_page:\n                    if True:",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine CAP marks section done instead of resumable",
+        rel_path="crawler/sections/engine.py",
+        old_text=(
+            "        def _cap_result() -> SectionResult:\n"
+            "            self.checkpoint.save_cursor(\n"
+            "                self.profile_id,\n"
+            "                self.section_name,\n"
+            "                last_cursor,\n"
+            '                status="capped",\n'
+            "                stop_reason=StopReason.CAP.value,\n"
+            "            )"
+        ),
+        new_text=(
+            "        def _cap_result() -> SectionResult:\n"
+            "            self.checkpoint.mark_section_done(\n"
+            "                self.profile_id,\n"
+            "                self.section_name,\n"
+            "                stop_reason=StopReason.CAP.value,\n"
+            "                last_cursor=last_cursor,\n"
+            "            )"
+        ),
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine marks SQLite seen before JSONL write",
+        rel_path="crawler/sections/engine.py",
+        old_text=(
+            "                if self.on_new_item is not None:\n"
+            "                    self.on_new_item(item)\n"
+            "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
+            "                seen_ids.add(item_id)"
+        ),
+        new_text=(
+            "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
+            "                seen_ids.add(item_id)\n"
+            "                if self.on_new_item is not None:\n"
+            "                    self.on_new_item(item)"
+        ),
         test_files=("tests/test_scroll_engine.py",),
     ),
 )

@@ -45,6 +45,7 @@ class SectionResult:
     scrolls: int = 0
     skipped_done: bool = False
     last_cursor: str | None = None
+    confirmation_path: str | None = None
 
 
 class JsonlSectionWriter:
@@ -212,6 +213,8 @@ class ScrollEngine:
         max_items: int | None = None,
         max_scrolls: int = 400,
         end_confirm_scrolls: int = 6,
+        end_confirm_reload: str = "auto",
+        end_confirm_reload_max_items: int = 200,
         accepted_connections: tuple[str, ...] | None = None,
         on_new_item: Callable[[BaseModel], None] | None = None,
         resume: bool = True,
@@ -232,6 +235,8 @@ class ScrollEngine:
         self.max_items = max_items
         self.max_scrolls = max_scrolls
         self.end_confirm_scrolls = max(1, end_confirm_scrolls)
+        self.end_confirm_reload = end_confirm_reload
+        self.end_confirm_reload_max_items = end_confirm_reload_max_items
         self.accepted_connections = accepted_connections
         self.on_new_item = on_new_item
         self.resume = resume
@@ -239,18 +244,31 @@ class ScrollEngine:
         self._sleep = sleep_fn
         self._now = now_fn
 
+    def _select_confirm_path(self, total_items: int) -> str:
+        mode = (self.end_confirm_reload or "auto").strip().lower()
+        if mode == "always":
+            return "reload_fast_forward"
+        if mode == "never":
+            return "scroll_jiggle"
+        if total_items <= self.end_confirm_reload_max_items:
+            return "reload_fast_forward"
+        return "scroll_jiggle"
+
     async def run(self) -> SectionResult:
         """Execute the scroll loop until END_OF_FEED, CAP, STALL_ABORT, BLOCK, or INTERRUPTED."""
         resume_state = self.checkpoint.get_resume_state(self.profile_id, self.section_name)
         seen_ids = self.checkpoint.get_seen_ids(self.profile_id, self.item_type)
 
-        if self.resume and resume_state is not None and resume_state.status == "done":
-            reason_str = resume_state.stop_reason or StopReason.END_OF_FEED.value
-            reason = StopReason(reason_str) if reason_str in StopReason._value2member_map_ else StopReason.END_OF_FEED
-            logger.info("[%s:%s] Already marked done (%s); skipping", self.profile_id, self.section_name, reason.value)
+        if (
+            self.resume
+            and resume_state is not None
+            and resume_state.status == "done"
+            and resume_state.stop_reason == StopReason.END_OF_FEED.value
+        ):
+            logger.info("[%s:%s] Already marked done (END_OF_FEED); skipping", self.profile_id, self.section_name)
             return SectionResult(
                 section=self.section_name,
-                stop_reason=reason,
+                stop_reason=StopReason.END_OF_FEED,
                 new_items=0,
                 total_items=len(seen_ids),
                 scrolls=0,
@@ -259,15 +277,20 @@ class ScrollEngine:
             )
 
         last_cursor: str | None = resume_state.last_cursor if resume_state else None
+        initial_known_seen = len(seen_ids)
+        ff_passed_ids: set[str] = set()
         new_saved = 0
         scrolls = 0
         saw_end_flag = False
         end_confirm_count = 0
-        fast_forwarding = len(seen_ids) > 0
         stall_detector = StallDetector(self.stall_config, now_fn=self._now)
 
-        def consume(batches: list[CollectedBatch]) -> tuple[int, int, PageInfo | None, bool]:
-            nonlocal last_cursor, new_saved, saw_end_flag, end_confirm_count, fast_forwarding
+        def consume(
+            batches: list[CollectedBatch],
+            *,
+            allow_retract_on_has_next: bool = True,
+        ) -> tuple[int, int, PageInfo | None, bool]:
+            nonlocal last_cursor, new_saved, saw_end_flag, end_confirm_count
             if not batches:
                 return 0, 0, None, False
 
@@ -282,16 +305,16 @@ class ScrollEngine:
                     break
                 item_id = str(item.id)
                 if item_id in seen_ids:
+                    ff_passed_ids.add(item_id)
                     batch_skipped_seen += 1
                     continue
+                if self.on_new_item is not None:
+                    self.on_new_item(item)
                 inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)
                 seen_ids.add(item_id)
-                fast_forwarding = False
                 if inserted:
                     new_saved += 1
                     batch_new += 1
-                    if self.on_new_item is not None:
-                        self.on_new_item(item)
                 if self.max_items is not None and len(seen_ids) >= self.max_items:
                     hit_cap = True
                     break
@@ -320,53 +343,60 @@ class ScrollEngine:
                     self.checkpoint.save_cursor(self.profile_id, self.section_name, last_cursor)
 
                 if scoped_pi.has_next_page:
-                    if saw_end_flag:
-                        logger.warning(
-                            "[%s:%s] end signal retracted (scoped has_next_page=True)",
-                            self.profile_id,
-                            self.section_name,
-                        )
-                        stall_detector.reset()
-                    saw_end_flag = False
-                    end_confirm_count = 0
+                    if allow_retract_on_has_next:
+                        if saw_end_flag:
+                            logger.warning(
+                                "[%s:%s] end signal retracted (scoped has_next_page=True)",
+                                self.profile_id,
+                                self.section_name,
+                            )
+                            stall_detector.reset()
+                        saw_end_flag = False
+                        end_confirm_count = 0
                 elif items or scoped_pi.end_cursor is not None or scoped_pi.connection_key is not None:
                     saw_end_flag = True
                     end_confirm_count = 0
 
             return batch_new, batch_skipped_seen, scoped_pi, hit_cap
 
+        def _cap_result() -> SectionResult:
+            self.checkpoint.save_cursor(
+                self.profile_id,
+                self.section_name,
+                last_cursor,
+                status="capped",
+                stop_reason=StopReason.CAP.value,
+            )
+            return SectionResult(
+                section=self.section_name,
+                stop_reason=StopReason.CAP,
+                new_items=new_saved,
+                total_items=len(seen_ids),
+                scrolls=scrolls,
+                last_cursor=last_cursor,
+            )
+
         try:
             # Consume initial landing batches before scrolling
             initial_batches = self.collector.drain()
             init_new, _, init_pi, init_cap = consume(initial_batches)
-            if init_new > 0:
+            if init_new > 0 or initial_batches:
                 stall_detector.record_progress(new_items=init_new, new_responses=len(initial_batches))
 
             await self._check_block(last_cursor)
 
             if init_cap or (self.max_items is not None and len(seen_ids) >= self.max_items):
-                self.checkpoint.mark_section_done(
-                    self.profile_id,
-                    self.section_name,
-                    stop_reason=StopReason.CAP.value,
-                    last_cursor=last_cursor,
-                )
-                return SectionResult(
-                    section=self.section_name,
-                    stop_reason=StopReason.CAP,
-                    new_items=new_saved,
-                    total_items=len(seen_ids),
-                    scrolls=scrolls,
-                    last_cursor=last_cursor,
-                )
+                return _cap_result()
 
             while scrolls < self.max_scrolls:
                 scrolls += 1
+                resp_before = getattr(self.collector, "responses_seen", 0)
                 await self.humanizer.human_scroll(self.page)
 
                 batches = await self.collector.wait_for_new(timeout=self.wait_timeout)
                 batches.extend(self.collector.drain())
                 batch_new, batch_skipped_seen, page_info, hit_cap = consume(batches)
+                resp_delta = max(0, getattr(self.collector, "responses_seen", 0) - resp_before)
 
                 await self._check_block(last_cursor)
 
@@ -382,25 +412,23 @@ class ScrollEngine:
                         page_info.has_next_page if page_info else None,
                         stall_detector._recovery_step,
                     )
-                    self.checkpoint.mark_section_done(
+                    return _cap_result()
+
+                if batch_skipped_seen > 0:
+                    logger.info(
+                        "[%s:%s] Fast-forward: passed=%d/%d known seen items (scroll=%d, batch_skipped=%d)",
                         self.profile_id,
                         self.section_name,
-                        stop_reason=StopReason.CAP.value,
-                        last_cursor=last_cursor,
-                    )
-                    return SectionResult(
-                        section=self.section_name,
-                        stop_reason=StopReason.CAP,
-                        new_items=new_saved,
-                        total_items=len(seen_ids),
-                        scrolls=scrolls,
-                        last_cursor=last_cursor,
+                        len(ff_passed_ids),
+                        initial_known_seen,
+                        scrolls,
+                        batch_skipped_seen,
                     )
 
                 if saw_end_flag:
                     if batch_new > 0:
                         end_confirm_count = 0
-                        stall_detector.record_progress(new_items=batch_new, new_responses=len(batches))
+                        stall_detector.record_progress(new_items=batch_new, new_responses=len(batches) + resp_delta)
                     else:
                         end_confirm_count += 1
                         logger.info(
@@ -414,28 +442,29 @@ class ScrollEngine:
                             self.end_confirm_scrolls,
                         )
                         if end_confirm_count >= self.end_confirm_scrolls:
-                            confirmed_eof, confirm_cap = await self._run_confirmation_pass(
-                                consume_fn=consume,
-                                stall_detector=stall_detector,
-                                seen_ids=seen_ids,
-                                get_cursor=lambda: last_cursor,
-                                previous_scrolls=scrolls,
+                            confirm_path = self._select_confirm_path(len(seen_ids))
+                            logger.info(
+                                "[%s:%s] Running END_OF_FEED confirmation path=%s (total_items=%d)",
+                                self.profile_id,
+                                self.section_name,
+                                confirm_path,
+                                len(seen_ids),
                             )
+                            if confirm_path == "reload_fast_forward":
+                                confirmed_eof, confirm_cap = await self._run_confirmation_pass(
+                                    consume_fn=lambda b: consume(b, allow_retract_on_has_next=False),
+                                    stall_detector=stall_detector,
+                                    get_cursor=lambda: last_cursor,
+                                    previous_scrolls=scrolls,
+                                )
+                            else:
+                                confirmed_eof, confirm_cap = await self._run_jiggle_confirmation(
+                                    consume_fn=lambda b: consume(b, allow_retract_on_has_next=False),
+                                    stall_detector=stall_detector,
+                                    get_cursor=lambda: last_cursor,
+                                )
                             if confirm_cap:
-                                self.checkpoint.mark_section_done(
-                                    self.profile_id,
-                                    self.section_name,
-                                    stop_reason=StopReason.CAP.value,
-                                    last_cursor=last_cursor,
-                                )
-                                return SectionResult(
-                                    section=self.section_name,
-                                    stop_reason=StopReason.CAP,
-                                    new_items=new_saved,
-                                    total_items=len(seen_ids),
-                                    scrolls=scrolls,
-                                    last_cursor=last_cursor,
-                                )
+                                return _cap_result()
                             if confirmed_eof:
                                 self.checkpoint.mark_section_done(
                                     self.profile_id,
@@ -450,11 +479,12 @@ class ScrollEngine:
                                     total_items=len(seen_ids),
                                     scrolls=scrolls,
                                     last_cursor=last_cursor,
+                                    confirmation_path=confirm_path,
                                 )
                         continue
 
-                # During fast-forward over already-seen items, receiving seen items still counts as response progress
-                progress_responses = len(batches) + (1 if (fast_forwarding and batch_skipped_seen > 0) else 0)
+                # Seen-item arrivals and collector responses count unconditionally as fast-forward progress
+                progress_responses = len(batches) + batch_skipped_seen + resp_delta
                 action = stall_detector.record_scroll(new_items=batch_new, new_responses=progress_responses)
 
                 logger.info(
@@ -490,43 +520,19 @@ class ScrollEngine:
                         )
                     await self._run_recovery_action(action)
                     if action in (RecoveryAction.RELOAD, RecoveryAction.RENAVIGATE):
-                        fast_forwarding = len(seen_ids) > 0
                         extra = await self.collector.wait_for_new(timeout=self.wait_timeout)
                         extra.extend(self.collector.drain())
-                        rec_new, _, _, rec_cap = consume(extra)
-                        if rec_new > 0:
-                            stall_detector.record_progress(new_items=rec_new, new_responses=len(extra))
+                        rec_new, rec_skipped, _, rec_cap = consume(extra)
+                        if rec_new > 0 or rec_skipped > 0 or extra:
+                            stall_detector.record_progress(
+                                new_items=rec_new,
+                                new_responses=len(extra) + rec_skipped,
+                            )
                         await self._check_block(last_cursor)
                         if rec_cap:
-                            self.checkpoint.mark_section_done(
-                                self.profile_id,
-                                self.section_name,
-                                stop_reason=StopReason.CAP.value,
-                                last_cursor=last_cursor,
-                            )
-                            return SectionResult(
-                                section=self.section_name,
-                                stop_reason=StopReason.CAP,
-                                new_items=new_saved,
-                                total_items=len(seen_ids),
-                                scrolls=scrolls,
-                                last_cursor=last_cursor,
-                            )
+                            return _cap_result()
 
-            self.checkpoint.mark_section_done(
-                self.profile_id,
-                self.section_name,
-                stop_reason=StopReason.CAP.value,
-                last_cursor=last_cursor,
-            )
-            return SectionResult(
-                section=self.section_name,
-                stop_reason=StopReason.CAP,
-                new_items=new_saved,
-                total_items=len(seen_ids),
-                scrolls=scrolls,
-                last_cursor=last_cursor,
-            )
+            return _cap_result()
 
         except (KeyboardInterrupt, asyncio.CancelledError):
             self.checkpoint.save_cursor(
@@ -536,6 +542,7 @@ class ScrollEngine:
                 status="interrupted",
                 stop_reason=StopReason.INTERRUPTED.value,
             )
+            self.checkpoint.flush()
             raise
 
     async def _run_confirmation_pass(
@@ -543,7 +550,6 @@ class ScrollEngine:
         *,
         consume_fn: Callable[[list[CollectedBatch]], tuple[int, int, PageInfo | None, bool]],
         stall_detector: StallDetector,
-        seen_ids: set[str],
         get_cursor: Callable[[], str | None],
         previous_scrolls: int,
     ) -> tuple[bool, bool]:
@@ -567,7 +573,7 @@ class ScrollEngine:
         empty_scrolls = 0
         ff_limit = max(previous_scrolls + 2, self.end_confirm_scrolls + 2)
 
-        for _ in range(ff_limit):
+        for ff_step in range(1, ff_limit + 1):
             await self.humanizer.human_scroll(self.page)
             ff_batches = await self.collector.wait_for_new(timeout=self.wait_timeout)
             ff_batches.extend(self.collector.drain())
@@ -580,8 +586,18 @@ class ScrollEngine:
                 stall_detector.record_progress(new_items=f_new, new_responses=len(ff_batches))
                 return False, False
 
-            if f_pi is not None:
-                saw_scoped_end = not f_pi.has_next_page
+            if f_skipped > 0:
+                logger.info(
+                    "[%s:%s] Confirmation fast-forward step %d/%d: skipped=%d seen items",
+                    self.profile_id,
+                    self.section_name,
+                    ff_step,
+                    ff_limit,
+                    f_skipped,
+                )
+
+            if f_pi is not None and not f_pi.has_next_page:
+                return True, False
             if f_skipped > 0 or ff_batches:
                 empty_scrolls = 0
             else:
@@ -590,7 +606,29 @@ class ScrollEngine:
             if (saw_scoped_end and empty_scrolls >= 1) or empty_scrolls >= 2:
                 return True, False
 
-        return len(seen_ids) >= 0, False
+        return True, False
+
+    async def _run_jiggle_confirmation(
+        self,
+        *,
+        consume_fn: Callable[[list[CollectedBatch]], tuple[int, int, PageInfo | None, bool]],
+        stall_detector: StallDetector,
+        get_cursor: Callable[[], str | None],
+    ) -> tuple[bool, bool]:
+        """Confirm end-of-feed on large sections via one scroll-up-and-back jiggle."""
+        logger.info("[%s:%s] Starting END_OF_FEED confirmation (scroll_jiggle)", self.profile_id, self.section_name)
+        self.collector.drain()
+        await self._run_recovery_action(RecoveryAction.SCROLL_JIGGLE)
+        j_batches = await self.collector.wait_for_new(timeout=self.wait_timeout)
+        j_batches.extend(self.collector.drain())
+        j_new, _, _, j_cap = consume_fn(j_batches)
+        await self._check_block(get_cursor())
+        if j_cap:
+            return False, True
+        if j_new > 0:
+            stall_detector.record_progress(new_items=j_new, new_responses=len(j_batches))
+            return False, False
+        return True, False
 
     async def _check_block(self, last_cursor: str | None) -> None:
         try:

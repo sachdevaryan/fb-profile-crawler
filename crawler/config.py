@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -76,6 +77,8 @@ class LimitsConfig(BaseModel):
     daily_action_budget: int = Field(default=2500, ge=1)
     max_scrolls_per_section: int = Field(default=400, ge=1)
     end_confirm_scrolls: int = Field(default=6, ge=1)
+    end_confirm_reload: Literal["auto", "always", "never"] = "auto"
+    end_confirm_reload_max_items: int = Field(default=200, ge=0)
     media_concurrency: int = Field(default=3, ge=1)
 
 

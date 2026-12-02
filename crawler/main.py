@@ -82,6 +82,7 @@ def _section_dict(result: SectionResult) -> dict[str, Any]:
         "scrolls": result.scrolls,
         "skipped_done": result.skipped_done,
         "last_cursor": result.last_cursor,
+        "confirmation_path": result.confirmation_path,
     }
 
 
@@ -118,6 +119,11 @@ def _write_summary(
     posts_count = int(sections.get("posts", {}).get("total_items", 0))
     reels_count = int(sections.get("reels", {}).get("total_items", 0))
     stop_reasons = {name: data["stop_reason"] for name, data in sections.items()}
+    confirmation_paths = {
+        name: data.get("confirmation_path")
+        for name, data in sections.items()
+        if data.get("confirmation_path")
+    }
 
     gaps: list[str] = []
     if header_res.availability != ProfileAvailability.OK:
@@ -142,6 +148,7 @@ def _write_summary(
             "about": len(header_res.profile.about),
         },
         "stop_reasons": stop_reasons,
+        "confirmation_paths": confirmation_paths,
         "sections": sections,
         "expected_vs_captured": {
             "posts": {"expected": max_items, "captured": posts_count},
@@ -333,7 +340,11 @@ async def run_crawl(
                 sleep_fn=sleep_fn,
             )
             return exit_code, summaries
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        store.flush()
+        return 130, summaries
     finally:
+        store.flush()
         if own_checkpoint:
             store.close()
 
@@ -377,6 +388,7 @@ async def _run_urls_in_session(
             )
             return 2, summaries
         except (KeyboardInterrupt, asyncio.CancelledError):
+            checkpoint.flush()
             logger.warning("Crawl interrupted on %s; checkpoint flushed.", url)
             print("[INTERRUPTED] Checkpoint flushed; exiting cleanly.", file=sys.stderr)
             return 130, summaries

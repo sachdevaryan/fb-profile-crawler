@@ -45,8 +45,18 @@ class CheckpointStore:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def flush(self) -> None:
+        """Commit any pending SQLite work and checkpoint the WAL safely."""
+        try:
+            self._conn.commit()
+            if str(self.db_path) != ":memory:":
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        except sqlite3.Error:
+            pass
+
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
+        """Flush and close the underlying SQLite connection."""
+        self.flush()
         self._conn.close()
 
     def _init_schema(self) -> None:

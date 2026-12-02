@@ -159,11 +159,11 @@ async def crawl_header(
     checkpoint.mark_section_done(key, "header", stop_reason=availability.value)
 
     logger.info(
-        "[%s:header] name=%s source=%s availability=%s",
+        "[%s:header] source=%s availability=%s name=%r",
         key,
-        _sanitize_log_value(profile.name),
         source_label.strip(),
         availability.value,
+        _sanitize_log_value(profile.name),
     )
     return HeaderResult(
         profile=profile,

@@ -362,6 +362,7 @@ async def open_session(config: CrawlerConfig | None = None) -> AsyncIterator[Bro
             },
             locale=cfg.browser.locale or LOCALE,
             timezone_id=cfg.browser.timezone_id or TIMEZONE_ID,
+            handle_sigint=False,
         )
         try:
             page = context.pages[0] if context.pages else await context.new_page()
@@ -370,4 +371,7 @@ async def open_session(config: CrawlerConfig | None = None) -> AsyncIterator[Bro
             collector.attach(context, page=page)
             yield BrowserSession(context=context, page=page, collector=collector, config=cfg)
         finally:
-            await context.close()
+            try:
+                await context.close()
+            except (PlaywrightError, OSError, RuntimeError) as exc:
+                logger.debug("Ignored browser context close error during shutdown: %s", exc)

@@ -61,7 +61,7 @@ async def crawl_reels(
 
     try:
         resume_state = checkpoint.get_resume_state(profile_id, "reels")
-        if resume and resume_state is not None and resume_state.status == "done":
+        if resume and resume_state is not None and resume_state.status == "done" and resume_state.stop_reason == "END_OF_FEED":
             engine = ScrollEngine(
                 page=session.page,
                 collector=session.collector,
@@ -76,6 +76,8 @@ async def crawl_reels(
                 max_items=max_items,
                 max_scrolls=config.limits.max_scrolls_per_section,
                 end_confirm_scrolls=confirm_scrolls,
+                end_confirm_reload=config.limits.end_confirm_reload,
+                end_confirm_reload_max_items=config.limits.end_confirm_reload_max_items,
                 accepted_connections=REELS_CONNECTIONS,
                 on_new_item=writer.append,
                 resume=True,
@@ -107,6 +109,8 @@ async def crawl_reels(
             max_items=max_items,
             max_scrolls=config.limits.max_scrolls_per_section,
             end_confirm_scrolls=confirm_scrolls,
+            end_confirm_reload=config.limits.end_confirm_reload,
+            end_confirm_reload_max_items=config.limits.end_confirm_reload_max_items,
             accepted_connections=REELS_CONNECTIONS,
             on_new_item=writer.append,
             resume=resume,
