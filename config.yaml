@@ -1,1 +1,48 @@
+browser:
+  channel: chrome
+  headless: false
+  viewport_width: 1366
+  viewport_height: 850
+  locale: en-US
+  timezone_id: Asia/Kolkata
+  navigation_timeout_ms: 30000
 
+pacing:
+  dwell_median_seconds: 2.2
+  dwell_sigma: 0.45
+  dwell_min_seconds: 0.8
+  dwell_max_seconds: 12.0
+  scroll_min_px: 420
+  scroll_max_px: 980
+  back_scroll_probability: 0.14
+  back_scroll_min_px: 80
+  back_scroll_max_px: 240
+  section_pause_min_seconds: 2.0
+  section_pause_max_seconds: 5.0
+
+limits:
+  max_actions_per_minute: 18
+  per_profile_cooldown_seconds: 45.0
+  daily_action_budget: 2500
+  max_scrolls_per_section: 400
+  media_concurrency: 3
+
+paths:
+  auth_dir: .auth/chrome-profile
+  output_dir: output
+  checkpoint_db: output/checkpoints.sqlite
+
+stall:
+  max_stagnant_scrolls: 6
+  max_stagnant_seconds: 25.0
+  wait_seconds: 5.0
+  max_wait_retries: 2
+  max_jiggle_retries: 2
+  max_reload_retries: 1
+  max_renavigate_retries: 1
+
+backoff:
+  initial_seconds: 2.0
+  max_seconds: 60.0
+  multiplier: 2.0
+  max_attempts: 4

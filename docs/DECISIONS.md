@@ -22,6 +22,22 @@
 - **Decision**: Implement `iter_dicts`, `find_nodes`, `extract_page_info`, and edge-index deferred chunk correlation in `crawler/parsers/graphql.py`.
 - **Why**: Facebook frequently shifts wrapper keys and Relay fragment boundaries without changing core node shapes (`Story`, `Photo`, `Video`, `ProfileTileSection`) or the `page_info` pagination handle (`end_cursor` / `has_next_page`). Generic traversal isolates parsers from wrapper churn while still preserving pagination state.
 
+## Checkpointing: SQLite WAL store with `INSERT OR IGNORE` deduplication
+
+- **Date**: 2026-12-02
+- **Problem**: Long profile feeds can crash, time out, or get rate-limited mid-crawl; plain JSON checkpoint files risk partial corruption on crash and duplicate records when replaying overlapping pages.
+- **Options**: (1) Rewrite a JSON state file after each scroll; (2) Use an embedded SQLite database (`profiles`, `sections`, `items`, `media` tables) in WAL mode with composite primary keys.
+- **Decision**: Implement `CheckpointStore` in `crawler/checkpoint.py` backed by SQLite WAL with `INSERT OR IGNORE` on `(profile_id, item_type, fb_id)` and section cursor/status tracking.
+- **Why**: SQLite transactions are atomic and crash-safe, `INSERT OR IGNORE` guarantees idempotent re-runs with zero duplicates, and storing per-section `last_cursor` + `stop_reason` lets interrupted crawls resume directly where they left off.
+
+## Stall handling: ordered recovery ladder instead of plain retry
+
+- **Date**: 2026-12-02
+- **Problem**: When a Facebook feed stops yielding new items or GraphQL responses, blindly repeating identical reloads or retries wastes actions, looks robotic, and can trigger account restrictions.
+- **Options**: (1) Fixed retry loop (`reload()` N times); (2) Graduated `StallDetector` recovery ladder triggered only after `N` stagnant scrolls or `T` stagnant seconds.
+- **Decision**: Step sequentially through `WAIT -> SCROLL_JIGGLE -> RELOAD -> RENAVIGATE -> ABORT`, resetting back to zero on any new item or response and classifying blocks separately via `classify_page_state`.
+- **Why**: Minor network hiccups clear with a brief `WAIT` or `SCROLL_JIGGLE`, stale React/Relay state clears with `RELOAD` / `RENAVIGATE`, and `ABORT` guarantees bounded retries while preserving SQLite checkpoints for safe inspection or resume.
+
 ---
 
 ## Decision Template

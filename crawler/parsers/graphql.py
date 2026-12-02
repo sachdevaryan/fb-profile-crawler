@@ -8,6 +8,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from crawler.models import (
     AboutSection,
@@ -286,6 +287,62 @@ def _extract_text(node: Any) -> str | None:
     return None
 
 
+def _vanity_from_url(url: str | None) -> str | None:
+    """Extract profile vanity slug from a canonical Facebook profile URL."""
+    if not url:
+        return None
+    parsed = urlparse(url)
+    path = parsed.path.strip("/")
+    if not path:
+        return None
+    first = path.split("/", 1)[0]
+    if first.lower() in ("profile.php", "people", "pages", "reel", "watch", "photo", "photo.php"):
+        return None
+    if first.isdigit():
+        return None
+    return first
+
+
+def _extract_intro_card_section(user: dict[str, Any]) -> AboutSection | None:
+    """Extract profile_intro_card context_items into an AboutSection if present."""
+    card = user.get("profile_intro_card")
+    if not isinstance(card, dict):
+        return None
+    edges = (card.get("context_items") or {}).get("edges") or []
+    if not isinstance(edges, list) or not edges:
+        return None
+    values: list[str] = []
+    fields: list[dict[str, str | None]] = []
+    for edge in edges:
+        if not isinstance(edge, dict) or not isinstance(edge.get("node"), dict):
+            continue
+        node = edge["node"]
+        val = _extract_text(node.get("title")) or _extract_text(node.get("short_title"))
+        ftype = _as_str(node.get("profile_field_type"))
+        link_url = _as_str(node.get("page_uri") or node.get("url"))
+        if val:
+            values.append(val)
+        if val or link_url:
+            fields.append(
+                {
+                    "id": _as_str(node.get("id")),
+                    "field_type": ftype,
+                    "value": val,
+                    "link_url": link_url,
+                    "detail": None,
+                }
+            )
+    if not values and not fields:
+        return None
+    return AboutSection(
+        id=_as_str(card.get("id")) or f"intro_{user.get('id', 'unknown')}",
+        section_type="profile_intro_card",
+        title="Intro",
+        values=values,
+        fields=fields,
+    )
+
+
 def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
     """Parse profile header payloads into (list[Profile], PageInfo)."""
     objs = _ensure_objects(payload)
@@ -358,11 +415,15 @@ def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
                     friend_text = friend_text or txt
                     friend_count = friend_count if friend_count is not None else parse_compact_count(txt)
 
+        profile_url = _as_str(user.get("url"))
+        username = _as_str(user.get("username_for_profile")) or _vanity_from_url(profile_url)
+        intro_section = _extract_intro_card_section(user)
+
         candidate = Profile(
             id=raw_id,
             name=_as_str(user.get("name")),
-            username=_as_str(user.get("username_for_profile")),
-            url=_as_str(user.get("url")),
+            username=username,
+            url=profile_url,
             bio=_as_str(user.get("bio")) or _extract_text(user.get("profile_status_text")),
             category=_as_str(user.get("category_name")),
             follower_count=follower_count,
@@ -371,6 +432,7 @@ def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
             friend_count_text=friend_text,
             profile_photo_url=profile_pic,
             cover_photo_url=cover_url,
+            about=[intro_section] if intro_section is not None else [],
         )
 
         existing = profiles_by_id.get(raw_id)
@@ -565,6 +627,9 @@ def parse_posts_page(payload: PayloadInput) -> tuple[list[Post], PageInfo]:
 
 def _extract_post(story: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> Post | None:
     """Build a Post from a Story node and any correlated deferred chunks."""
+    if story.get("sponsored_data") is not None:
+        logger.debug("Skipping sponsored Story node %s", story.get("post_id") or story.get("id"))
+        return None
     roots: list[Any] = [story, *extra_chunks]
     raw_id = _as_str(story.get("post_id"))
     if not raw_id:

@@ -1,2 +1,340 @@
 """SQLite checkpoint store for idempotent, resumable crawling."""
 
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(tz=timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class SectionResumeState:
+    """Persisted checkpoint status for a single profile section."""
+
+    profile_id: str
+    section_name: str
+    status: str
+    last_cursor: str | None
+    stop_reason: str | None
+    updated_at: str
+
+
+class CheckpointStore:
+    """SQLite-backed idempotent checkpoint and deduplication store."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path))
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def __enter__(self) -> CheckpointStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS profiles (
+                    profile_id TEXT PRIMARY KEY,
+                    url TEXT,
+                    name TEXT,
+                    status TEXT NOT NULL DEFAULT 'in_progress',
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sections (
+                    profile_id TEXT NOT NULL,
+                    section_name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    last_cursor TEXT,
+                    stop_reason TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, section_name)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS items (
+                    profile_id TEXT NOT NULL,
+                    item_type TEXT NOT NULL,
+                    fb_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, item_type, fb_id)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS media (
+                    profile_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    item_id TEXT,
+                    media_type TEXT,
+                    local_path TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, url)
+                );
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_items_lookup ON items (profile_id, item_type, fb_id);"
+            )
+
+    def upsert_profile(
+        self,
+        profile_id: str,
+        *,
+        url: str | None = None,
+        name: str | None = None,
+        status: str = "in_progress",
+    ) -> None:
+        """Create or update a profile tracking record."""
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO profiles (profile_id, url, name, status, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    url = COALESCE(excluded.url, profiles.url),
+                    name = COALESCE(excluded.name, profiles.name),
+                    status = excluded.status,
+                    updated_at = excluded.updated_at;
+                """,
+                (profile_id, url, name, status, now),
+            )
+
+    def save_cursor(
+        self,
+        profile_id: str,
+        section_name: str,
+        cursor: str | None,
+        *,
+        status: str = "in_progress",
+        stop_reason: str | None = None,
+    ) -> None:
+        """Persist the latest pagination cursor for a section."""
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO sections (profile_id, section_name, status, last_cursor, stop_reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, section_name) DO UPDATE SET
+                    status = excluded.status,
+                    last_cursor = COALESCE(excluded.last_cursor, sections.last_cursor),
+                    stop_reason = COALESCE(excluded.stop_reason, sections.stop_reason),
+                    updated_at = excluded.updated_at;
+                """,
+                (profile_id, section_name, status, cursor, stop_reason, now),
+            )
+
+    def mark_section_done(
+        self,
+        profile_id: str,
+        section_name: str,
+        *,
+        stop_reason: str = "completed",
+        last_cursor: str | None = None,
+    ) -> None:
+        """Mark a section as completed with its terminal stop reason."""
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO sections (profile_id, section_name, status, last_cursor, stop_reason, updated_at)
+                VALUES (?, ?, 'done', ?, ?, ?)
+                ON CONFLICT(profile_id, section_name) DO UPDATE SET
+                    status = 'done',
+                    last_cursor = COALESCE(excluded.last_cursor, sections.last_cursor),
+                    stop_reason = excluded.stop_reason,
+                    updated_at = excluded.updated_at;
+                """,
+                (profile_id, section_name, last_cursor, stop_reason, now),
+            )
+
+    def get_resume_state(
+        self,
+        profile_id: str,
+        section_name: str | None = None,
+    ) -> SectionResumeState | dict[str, SectionResumeState] | None:
+        """Load persisted section state(s) for resuming an interrupted crawl."""
+        if section_name is not None:
+            row = self._conn.execute(
+                """
+                SELECT profile_id, section_name, status, last_cursor, stop_reason, updated_at
+                FROM sections
+                WHERE profile_id = ? AND section_name = ?;
+                """,
+                (profile_id, section_name),
+            ).fetchone()
+            if row is None:
+                return None
+            return SectionResumeState(
+                profile_id=row["profile_id"],
+                section_name=row["section_name"],
+                status=row["status"],
+                last_cursor=row["last_cursor"],
+                stop_reason=row["stop_reason"],
+                updated_at=row["updated_at"],
+            )
+
+        rows = self._conn.execute(
+            """
+            SELECT profile_id, section_name, status, last_cursor, stop_reason, updated_at
+            FROM sections
+            WHERE profile_id = ?;
+            """,
+            (profile_id,),
+        ).fetchall()
+        return {
+            row["section_name"]: SectionResumeState(
+                profile_id=row["profile_id"],
+                section_name=row["section_name"],
+                status=row["status"],
+                last_cursor=row["last_cursor"],
+                stop_reason=row["stop_reason"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        }
+
+    def upsert_item(
+        self,
+        profile_id: str,
+        item_type: str,
+        fb_id: str,
+        payload: BaseModel | dict[str, Any],
+    ) -> bool:
+        """Insert an item deduplicated by (profile_id, item_type, fb_id); returns True if new."""
+        if isinstance(payload, BaseModel):
+            serialized = payload.model_dump_json()
+        else:
+            serialized = json.dumps(payload, default=str)
+
+        now = _utc_now_iso()
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO items (profile_id, item_type, fb_id, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (profile_id, item_type, fb_id, serialized, now),
+            )
+        return cursor.rowcount > 0
+
+    def is_item_seen(self, profile_id: str, item_type: str, fb_id: str) -> bool:
+        """Check whether an item with the given Facebook ID has already been checkpointed."""
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM items
+            WHERE profile_id = ? AND item_type = ? AND fb_id = ?
+            LIMIT 1;
+            """,
+            (profile_id, item_type, fb_id),
+        ).fetchone()
+        return row is not None
+
+    def get_seen_ids(self, profile_id: str, item_type: str) -> set[str]:
+        """Return all persisted Facebook IDs for a profile and item_type."""
+        rows = self._conn.execute(
+            "SELECT fb_id FROM items WHERE profile_id = ? AND item_type = ?;",
+            (profile_id, item_type),
+        ).fetchall()
+        return {str(row["fb_id"]) for row in rows}
+
+    def get_items(self, profile_id: str, item_type: str | None = None) -> list[dict[str, Any]]:
+        """Return deserialized item payloads stored for a profile."""
+        if item_type is not None:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM items WHERE profile_id = ? AND item_type = ? ORDER BY rowid;",
+                (profile_id, item_type),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM items WHERE profile_id = ? ORDER BY rowid;",
+                (profile_id,),
+            ).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def record_media(
+        self,
+        profile_id: str,
+        url: str,
+        status: str,
+        *,
+        item_id: str | None = None,
+        media_type: str | None = None,
+        local_path: str | None = None,
+        error: str | None = None,
+        increment_attempts: bool = True,
+    ) -> None:
+        """Record or update media download state and attempt counter."""
+        now = _utc_now_iso()
+        attempt_inc = 1 if increment_attempts else 0
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO media (
+                    profile_id, url, item_id, media_type, local_path, status, attempts, last_error, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, url) DO UPDATE SET
+                    item_id = COALESCE(excluded.item_id, media.item_id),
+                    media_type = COALESCE(excluded.media_type, media.media_type),
+                    local_path = COALESCE(excluded.local_path, media.local_path),
+                    status = excluded.status,
+                    attempts = media.attempts + ?,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    profile_id,
+                    url,
+                    item_id,
+                    media_type,
+                    local_path,
+                    status,
+                    attempt_inc,
+                    error,
+                    now,
+                    attempt_inc,
+                ),
+            )
+
+    def get_media_record(self, profile_id: str, url: str) -> dict[str, Any] | None:
+        """Return the checkpointed media row for (profile_id, url) if present."""
+        row = self._conn.execute(
+            "SELECT * FROM media WHERE profile_id = ? AND url = ?;",
+            (profile_id, url),
+        ).fetchone()
+        return dict(row) if row is not None else None
