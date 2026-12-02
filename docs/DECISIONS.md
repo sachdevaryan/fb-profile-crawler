@@ -38,6 +38,14 @@
 - **Decision**: Step sequentially through `WAIT -> SCROLL_JIGGLE -> RELOAD -> RENAVIGATE -> ABORT`, resetting back to zero on any new item or response and classifying blocks separately via `classify_page_state`.
 - **Why**: Minor network hiccups clear with a brief `WAIT` or `SCROLL_JIGGLE`, stale React/Relay state clears with `RELOAD` / `RENAVIGATE`, and `ABORT` guarantees bounded retries while preserving SQLite checkpoints for safe inspection or resume.
 
+## Session collector: parse inside the response handler, retain no raw bodies
+
+- **Date**: 2026-12-02
+- **Problem**: Buffering full Playwright `/api/graphql/` and HTML document response bodies across a multi-thousand-post crawl inflates memory usage, risks retaining sensitive request headers/cookies/`post_data`, and fails when Playwright garbage-collects or closes detached navigation frames before a deferred read.
+- **Options**: (1) Store raw `Response` handles or raw response bytes in memory/disk for post-processing; (2) Read `await response.body()` immediately inside the `ResponseCollector` event handler (guarded by `is_navigation_request()` and catching Playwright `Error`), parse into Pydantic models right away, and discard raw bytes, headers, cookies, and `post_data`.
+- **Decision**: Parse GraphQL and SSR document bodies synchronously inside `ResponseCollector.handle_response`, retain zero raw bodies/headers/cookies/`post_data`, and push only typed `CollectedBatch` objects onto an `asyncio.Queue`.
+- **Why**: Reading inside the handler avoids detached-frame body errors, discarding raw bytes bounds memory on long feeds, and emitting only typed Pydantic models + sanitized error codes prevents accidental credential/cookie retention.
+
 ---
 
 ## Decision Template

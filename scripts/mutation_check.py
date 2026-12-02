@@ -87,11 +87,39 @@ MUTATIONS: tuple[MutationCase, ...] = (
         test_files=("tests/test_blockdetect.py",),
     ),
     MutationCase(
-        name="classify_url maps /reel/ to PROFILE",
+        name="classify_url maps /reel/ to VANITY_PROFILE",
         rel_path="crawler/resolver.py",
-        old_text='if segments[0] == "reel":\n        return UrlKind.VIDEO',
-        new_text='if segments[0] == "reel":\n        return UrlKind.PROFILE',
+        old_text='if segments[0] == "reel":\n        return UrlKind.REEL',
+        new_text='if segments[0] == "reel":\n        return UrlKind.VANITY_PROFILE',
         test_files=("tests/test_resolver_url.py",),
+    ),
+    MutationCase(
+        name="classify_url treats /profile.php as VANITY_PROFILE",
+        rel_path="crawler/resolver.py",
+        old_text='if id_vals and id_vals[0].strip().isdigit():\n            return UrlKind.PROFILE_ID',
+        new_text='if id_vals and id_vals[0].strip().isdigit():\n            return UrlKind.VANITY_PROFILE',
+        test_files=("tests/test_resolver_url.py",),
+    ),
+    MutationCase(
+        name="check_page_state ignores CHECKPOINT",
+        rel_path="crawler/blockdetect.py",
+        old_text="if assessment.state in _HARD_BLOCK_STATES:\n        raise CrawlBlocked(assessment)",
+        new_text=(
+            "if assessment.state in (PageState.LOGIN_WALL, PageState.RATE_LIMITED):\n"
+            "        raise CrawlBlocked(assessment)"
+        ),
+        test_files=("tests/test_session_and_blockdetect_live.py",),
+    ),
+    MutationCase(
+        name="ResponseCollector retains raw bodies",
+        rel_path="crawler/session.py",
+        old_text='objs = parse_response(body_bytes.decode("utf-8", errors="replace"))\n        del body_bytes',
+        new_text=(
+            'self._retained_bodies = getattr(self, "_retained_bodies", [])\n'
+            '        self._retained_bodies.append(body_bytes)\n'
+            '        objs = parse_response(body_bytes.decode("utf-8", errors="replace"))'
+        ),
+        test_files=("tests/test_session_and_blockdetect_live.py",),
     ),
 )
 

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from playwright.async_api import Error as PlaywrightError
+
 from crawler.config import StallConfig
 
 
@@ -20,6 +22,24 @@ class PageState(str, Enum):
     RATE_LIMITED = "RATE_LIMITED"
     PROFILE_UNAVAILABLE = "PROFILE_UNAVAILABLE"
     FEED_STALLED = "FEED_STALLED"
+
+
+class ProfileAvailability(str, Enum):
+    """Public accessibility and content status of a target profile."""
+
+    OK = "OK"
+    PRIVATE = "PRIVATE"
+    UNAVAILABLE = "UNAVAILABLE"
+    EMPTY = "EMPTY"
+
+
+class CrawlBlocked(RuntimeError):
+    """Raised when a login wall, checkpoint, or rate limit requires halting the crawl."""
+
+    def __init__(self, assessment: BlockAssessment) -> None:
+        self.assessment = assessment
+        self.state = assessment.state
+        super().__init__(f"{assessment.state.value}: {assessment.reason}")
 
 
 class RecoveryAction(str, Enum):
@@ -85,11 +105,34 @@ _CHECKPOINT_GQL_CODES = {190, 368, 459}
 _UNAVAILABLE_TEXT_MARKERS = (
     "this content isn't available right now",
     "this content isn’t available right now",
+    "this content isn't available",
+    "this content isn’t available",
     "this page isn't available",
     "this page isn’t available",
     "the link you followed may be broken",
     "content not found",
     "isn't available at the moment",
+)
+
+_PRIVATE_TEXT_MARKERS = (
+    "locked his profile",
+    "locked her profile",
+    "locked their profile",
+    "this profile is locked",
+    "only shares some information with everyone",
+    "this account is private",
+    "you must be friends",
+    "add friend to see",
+)
+
+_EMPTY_TEXT_MARKERS = (
+    "no posts available",
+    "no posts to show",
+    "hasn't posted",
+    "hasn’t posted",
+    "nothing to show",
+    "no reels yet",
+    "no videos yet",
 )
 
 
@@ -173,6 +216,65 @@ def classify_page_state(
         return BlockAssessment(PageState.FEED_STALLED, "Feed stopped yielding new items or responses", codes)
 
     return BlockAssessment(PageState.OK, "Page healthy", codes)
+
+
+def classify_profile_availability(
+    *,
+    text: str = "",
+    has_header: bool = False,
+    item_count: int = 0,
+) -> ProfileAvailability:
+    """Classify a non-blocked profile as OK, PRIVATE, UNAVAILABLE, or EMPTY."""
+    text_l = text.lower()
+    if any(marker in text_l for marker in _UNAVAILABLE_TEXT_MARKERS):
+        return ProfileAvailability.UNAVAILABLE
+    if any(marker in text_l for marker in _PRIVATE_TEXT_MARKERS):
+        return ProfileAvailability.PRIVATE
+    if any(marker in text_l for marker in _EMPTY_TEXT_MARKERS):
+        return ProfileAvailability.EMPTY
+    if has_header and item_count == 0:
+        return ProfileAvailability.EMPTY
+    return ProfileAvailability.OK
+
+
+_HARD_BLOCK_STATES = frozenset(
+    {
+        PageState.LOGIN_WALL,
+        PageState.CHECKPOINT,
+        PageState.RATE_LIMITED,
+    }
+)
+
+
+async def check_page_state(
+    page: Any,
+    collector: Any = None,
+    *,
+    http_status: int | None = None,
+    is_stalled: bool = False,
+) -> PageState:
+    """Inspect live/fake page URL, visible text, and collector errors; raise CrawlBlocked on blocks."""
+    url = str(getattr(page, "url", "") or "")
+    visible_text = ""
+    try:
+        if hasattr(page, "inner_text"):
+            visible_text = str(await page.inner_text("body") or "")
+        elif hasattr(page, "evaluate"):
+            visible_text = str(await page.evaluate("() => document.body ? document.body.innerText : ''") or "")
+    except (PlaywrightError, AttributeError, RuntimeError):
+        visible_text = ""
+
+    graphql_payloads = getattr(collector, "recent_error_payloads", ()) if collector is not None else ()
+    assessment = classify_page_state(
+        url=url,
+        text=visible_text,
+        graphql_payloads=graphql_payloads,
+        http_status=http_status,
+        is_stalled=is_stalled,
+    )
+    if assessment.state in _HARD_BLOCK_STATES:
+        raise CrawlBlocked(assessment)
+    return assessment.state
 
 
 class StallDetector:
