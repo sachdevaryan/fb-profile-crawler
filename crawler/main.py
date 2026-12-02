@@ -20,6 +20,7 @@ from crawler.humanize import (
     enforce_cooldown_guard,
     sample_cooldown,
 )
+from crawler.models import Profile
 from crawler.resolver import ProfileTarget, resolve
 from crawler.sections.engine import SectionResult, StopReason
 from crawler.sections.header import HeaderResult, crawl_header
@@ -38,6 +39,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=Path("config.yaml"), help="Path to config.yaml")
     parser.add_argument("--max-items", type=int, default=None, help="Maximum items per section")
     parser.add_argument("--resume", action="store_true", help="Resume from SQLite checkpoints")
+    parser.add_argument(
+        "--repair",
+        action="store_true",
+        help="Re-run only the reels section for a profile, merging enriched fields by ID.",
+    )
     parser.add_argument("--skip-media", action="store_true", help="Skip downloading media files")
     parser.add_argument(
         "--allow-fast",
@@ -175,49 +181,91 @@ async def crawl_profile(
     humanizer: Humanizer,
     max_items: int | None = None,
     resume: bool = True,
+    repair: bool = False,
     skip_media: bool = False,
     end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
 ) -> dict[str, Any]:
-    """Run resolve -> header -> posts -> reels sequentially for one URL."""
+    """Run resolve -> header -> posts -> reels sequentially (or reels-only when repair=True)."""
     target = await resolve(url, session)
-    header_res = await crawl_header(
-        target,
-        session,
-        checkpoint,
-        output_dir=Path(cfg.paths.output_dir),
-        humanizer=humanizer,
-        resume=resume,
-    )
+    output_root = Path(cfg.paths.output_dir)
+
+    if repair:
+        header_res = _load_existing_header_result(target, output_root)
+        if header_res is None:
+            header_res = await crawl_header(
+                target,
+                session,
+                checkpoint,
+                output_dir=output_root,
+                humanizer=humanizer,
+                resume=False,
+            )
+    else:
+        header_res = await crawl_header(
+            target,
+            session,
+            checkpoint,
+            output_dir=output_root,
+            humanizer=humanizer,
+            resume=resume,
+        )
+
     profile_dir = header_res.profile_json_path.parent
     profile_id = target.profile_id or header_res.profile.id or header_res.profile_key
     sections: dict[str, dict[str, Any]] = {}
 
-    if header_res.availability in (ProfileAvailability.PRIVATE, ProfileAvailability.UNAVAILABLE):
-        for sec_name in ("posts", "reels"):
-            sections[sec_name] = {
-                "stop_reason": header_res.availability.value,
+    if repair:
+        summary_path = profile_dir / "summary.json"
+        if summary_path.exists():
+            existing_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+            existing_posts = (existing_sum.get("sections") or {}).get("posts")
+            if isinstance(existing_posts, dict):
+                sections["posts"] = dict(existing_posts)
+        if "posts" not in sections:
+            posts_cnt = len(checkpoint.get_items(profile_id, "post"))
+            posts_state = checkpoint.get_resume_state(profile_id, "posts")
+            sections["posts"] = {
+                "stop_reason": (posts_state.stop_reason if posts_state and posts_state.stop_reason else "SKIPPED_REPAIR"),
                 "new_items": 0,
-                "total_items": 0,
+                "total_items": posts_cnt,
                 "scrolls": 0,
-                "skipped_done": False,
-                "last_cursor": None,
+                "skipped_done": True,
+                "last_cursor": posts_state.last_cursor if posts_state else None,
+                "confirmation_path": None,
             }
-        return _write_summary(
-            profile_dir=profile_dir,
-            target=target,
-            header_res=header_res,
-            profile_id=profile_id,
-            sections=sections,
-            max_items=max_items,
-            skip_media=skip_media,
+        section_specs: tuple[tuple[str, str, Any, dict[str, Any]], ...] = (
+            ("reels", "reel", crawl_reels, {}),
         )
+        effective_resume = False
+    else:
+        if header_res.availability in (ProfileAvailability.PRIVATE, ProfileAvailability.UNAVAILABLE):
+            for sec_name in ("posts", "reels"):
+                sections[sec_name] = {
+                    "stop_reason": header_res.availability.value,
+                    "new_items": 0,
+                    "total_items": 0,
+                    "scrolls": 0,
+                    "skipped_done": False,
+                    "last_cursor": None,
+                }
+            return _write_summary(
+                profile_dir=profile_dir,
+                target=target,
+                header_res=header_res,
+                profile_id=profile_id,
+                sections=sections,
+                max_items=max_items,
+                skip_media=skip_media,
+            )
 
-    section_specs = (
-        ("posts", "post", crawl_posts, {"initial_batches": header_res.initial_batches}),
-        ("reels", "reel", crawl_reels, {}),
-    )
+        section_specs = (
+            ("posts", "post", crawl_posts, {"initial_batches": header_res.initial_batches}),
+            ("reels", "reel", crawl_reels, {}),
+        )
+        effective_resume = resume
+
     for sec_name, item_type, fn, extra_kwargs in section_specs:
         try:
             result = await fn(
@@ -229,7 +277,7 @@ async def crawl_profile(
                 config=cfg,
                 humanizer=humanizer,
                 max_items=max_items,
-                resume=resume,
+                resume=effective_resume,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
@@ -290,6 +338,7 @@ async def run_crawl(
     *,
     max_items: int | None = None,
     resume: bool = True,
+    repair: bool = False,
     skip_media: bool = False,
     session: Any | None = None,
     checkpoint: CheckpointStore | None = None,
@@ -318,6 +367,7 @@ async def run_crawl(
                 humanizer=hum,
                 max_items=max_items,
                 resume=resume,
+                repair=repair,
                 skip_media=skip_media,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
@@ -334,6 +384,7 @@ async def run_crawl(
                 humanizer=hum,
                 max_items=max_items,
                 resume=resume,
+                repair=repair,
                 skip_media=skip_media,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
@@ -349,6 +400,37 @@ async def run_crawl(
             store.close()
 
 
+def _load_existing_header_result(target: ProfileTarget, output_root: Path) -> HeaderResult | None:
+    """Reuse an already-saved profile.json for --repair mode so header/posts need not re-run."""
+    candidates: list[Path] = []
+    for key in (target.profile_id, target.slug):
+        if key:
+            candidates.append(output_root / key / "profile.json")
+    if output_root.is_dir():
+        for sum_path in sorted(output_root.glob("*/summary.json")):
+            try:
+                sdata = json.loads(sum_path.read_text(encoding="utf-8"))
+                if sdata.get("canonical_url") == target.canonical_url:
+                    candidates.append(sum_path.parent / "profile.json")
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    for pjson in candidates:
+        if pjson.exists():
+            prof = Profile.model_validate_json(pjson.read_text(encoding="utf-8"))
+            shot = pjson.parent / "screenshots" / "landing.png"
+            return HeaderResult(
+                profile=prof,
+                profile_key=pjson.parent.name,
+                availability=ProfileAvailability.OK,
+                source="cached",
+                profile_json_path=pjson,
+                screenshot_path=shot if shot.exists() else None,
+                initial_batches=[],
+            )
+    return None
+
+
 async def _run_urls_in_session(
     *,
     urls: list[str],
@@ -358,6 +440,7 @@ async def _run_urls_in_session(
     humanizer: Humanizer,
     max_items: int | None,
     resume: bool,
+    repair: bool,
     skip_media: bool,
     end_confirm_scrolls: int | None,
     wait_timeout: float,
@@ -374,6 +457,7 @@ async def _run_urls_in_session(
                 humanizer=humanizer,
                 max_items=max_items,
                 resume=resume,
+                repair=repair,
                 skip_media=skip_media,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
@@ -444,6 +528,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg,
                 max_items=args.max_items,
                 resume=args.resume,
+                repair=args.repair,
                 skip_media=args.skip_media,
             )
         )

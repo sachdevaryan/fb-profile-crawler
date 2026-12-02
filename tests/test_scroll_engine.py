@@ -1066,26 +1066,104 @@ def test_header_log_sanitizes_control_chars_and_logs_clean_source(tmp_path: Path
 
 
 def test_validate_output_checks_duplicates_counts_and_foreign_owners(tmp_path: Path) -> None:
-    """scripts/validate_output.py passes valid output and exits non-zero on dupes, count mismatch, or foreign owner."""
+    """scripts/validate_output.py enforces integrity, fill thresholds (90%), photo exemption, and N/A display."""
     pdir = tmp_path / "prof1"
     pdir.mkdir()
     (pdir / "summary.json").write_text(
-        json.dumps({"profile_id": "prof1", "profile_key": "prof1", "counts": {"posts": 1, "reels": 1}}),
+        json.dumps({"profile_id": "prof1", "profile_key": "prof1", "counts": {"posts": 2, "reels": 1}}),
         encoding="utf-8",
     )
     (pdir / "posts.jsonl").write_text(
-        json.dumps({"id": "p1", "owner_id": "prof1", "text": "hello", "created_at": "2025-01-01T00:00:00Z", "reaction_count": 5}) + "\n",
+        json.dumps(
+            {
+                "id": "p1",
+                "owner_id": "prof1",
+                "text": "hello",
+                "created_at": "2025-01-01T00:00:00Z",
+                "reaction_count": 5,
+                "comment_count": 2,
+                "share_count": 1,
+                "image_urls": ["https://cdn.example/1.jpg"],
+            }
+        )
+        + "\n"
+        # Photo-only post without text should be exempt from posts.text threshold
+        + json.dumps(
+            {
+                "id": "p2",
+                "owner_id": "prof1",
+                "text": None,
+                "created_at": "2025-01-01T00:00:00Z",
+                "reaction_count": 4,
+                "comment_count": 1,
+                "share_count": 0,
+                "image_urls": ["https://cdn.example/2.jpg"],
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     (pdir / "reels.jsonl").write_text(
-        json.dumps({"id": "r1", "owner_id": "prof1", "play_count_raw": "1K", "duration_ms": 15000}) + "\n",
+        json.dumps(
+            {
+                "id": "r1",
+                "owner_id": "prof1",
+                "text": "reel caption",
+                "created_at": "2025-01-01T00:00:00Z",
+                "reaction_count": 10,
+                "comment_count": 2,
+                "share_count": 1,
+                "progressive_url": "https://cdn.example/r1.mp4",
+                "play_count_raw": "1K",
+                "duration_ms": 15000,
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     report_path = tmp_path / "OUTPUT_VALIDATION.md"
     assert validate_output_main([str(pdir), "--report", str(report_path)]) == 0
     assert report_path.exists()
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "| N/A | N/A |" in report_text
+
+    # Below 90% threshold (e.g. 50% reaction_count on reels) -> FAIL naming the field
+    (pdir / "summary.json").write_text(
+        json.dumps({"profile_id": "prof1", "profile_key": "prof1", "counts": {"posts": 2, "reels": 2}}),
+        encoding="utf-8",
+    )
+    (pdir / "reels.jsonl").write_text(
+        (pdir / "reels.jsonl").read_text(encoding="utf-8")
+        + json.dumps(
+            {
+                "id": "r2",
+                "owner_id": "prof1",
+                "text": "reel 2",
+                "created_at": "2025-01-01T00:00:00Z",
+                "reaction_count": None,
+                "comment_count": None,
+                "share_count": None,
+                "progressive_url": "https://cdn.example/r2.mp4",
+                "play_count_raw": "2K",
+                "duration_ms": 12000,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fail_report = tmp_path / "FAIL_VALIDATION.md"
+    assert validate_output_main([str(pdir), "--report", str(fail_report)]) != 0
+    fail_text = fail_report.read_text(encoding="utf-8")
+    assert "reels.reaction_count" in fail_text
+    assert "reels.comment_count" in fail_text
+    assert "reels.share_count" in fail_text
 
     # Foreign owner -> non-zero
+    (pdir / "summary.json").write_text(
+        json.dumps({"profile_id": "prof1", "profile_key": "prof1", "counts": {"posts": 1, "reels": 0}}),
+        encoding="utf-8",
+    )
+    (pdir / "reels.jsonl").write_text("", encoding="utf-8")
     (pdir / "posts.jsonl").write_text(
         json.dumps({"id": "p1", "owner_id": "other_profile"}) + "\n",
         encoding="utf-8",
@@ -1463,3 +1541,403 @@ def test_open_session_passes_handle_sigint_false_and_ignores_close_error(tmp_pat
 
     asyncio.run(exercise())
     assert recorded_kwargs.get("handle_sigint") is False
+
+
+def test_two_batch_reels_appsection_and_reelsrenderer_correlates_all_feedback_and_missing_reason() -> None:
+    """Two-batch fixture (AppSectionFeed nested edges + ReelsRenderer) gets 20/20 feedback; absent sets reason."""
+    from crawler.parsers.graphql import parse_reels_page
+
+    # Batch 1: ProfileCometAppSectionFeedPaginationQuery shape with nested outer edges[2] before aggregated_fb_shorts.edges[k]
+    app_section_edges = []
+    app_section_deferred = []
+    for k in range(10):
+        vid = f"reel_{k}"
+        sid = f"story_{k}"
+        app_section_edges.append(
+            {
+                "profile_reel_node": {
+                    "node": {
+                        "__typename": "Story",
+                        "id": sid,
+                        "post_id": f"post_{k}",
+                        "creation_time": 1700000000 + k,
+                        "attachments": [
+                            {
+                                "media": {
+                                    "__typename": "Video",
+                                    "id": vid,
+                                    "playable_duration_in_ms": 15000,
+                                    "play_count_reduced": f"{k + 1}K",
+                                    "browser_native_hd_url": f"https://video.example/{vid}_hd.mp4",
+                                    "owner": {"id": "prof1", "name": "Test Brand"},
+                                }
+                            }
+                        ],
+                    }
+                }
+            }
+        )
+        app_section_deferred.append(
+            {
+                "label": "FBReelsMediaTransitionContainer_video$defer$FBReelsFeedbackBar_feedback",
+                "path": [
+                    "node",
+                    "timeline_nav_app_sections",
+                    "edges",
+                    2,
+                    "node",
+                    "all_collections",
+                    "edges",
+                    0,
+                    "node",
+                    "style_renderer",
+                    "collection",
+                    "aggregated_fb_shorts",
+                    "edges",
+                    k,
+                    "profile_reel_node",
+                    "node",
+                ],
+                "data": {
+                    "id": sid,
+                    "post_id": f"post_{k}",
+                    "video": {"id": vid},
+                    "feedback": {
+                        "id": f"fb_{k}",
+                        "unified_reactors": {"count": 100 + k},
+                        "total_comment_count": 10 + k,
+                        "share_count_reduced": f"{k + 1}",
+                    },
+                },
+            }
+        )
+    batch1_objs = [
+        {
+            "data": {
+                "node": {
+                    "timeline_nav_app_sections": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "all_collections": {
+                                        "edges": [
+                                            {
+                                                "node": {
+                                                    "style_renderer": {
+                                                        "collection": {
+                                                            "aggregated_fb_shorts": {
+                                                                "edges": app_section_edges,
+                                                                "page_info": {"has_next_page": True, "end_cursor": "c_r1"},
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        *app_section_deferred,
+    ]
+    vids1, pi1 = parse_reels_page(batch1_objs, diagnostics_dir=None)
+    assert len(vids1) == 10
+    assert all(v.reaction_count == 100 + i for i, v in enumerate(vids1))
+    assert all(v.comment_count == 10 + i for i, v in enumerate(vids1))
+    assert all(v.share_count == i + 1 for i, v in enumerate(vids1))
+    assert all(v.counts_missing_reason is None for v in vids1)
+    assert pi1.end_cursor == "c_r1"
+
+    # Batch 2: ProfileCometAppCollectionReelsRendererPaginationQuery shape (k=10..19)
+    rr_edges = []
+    rr_deferred = []
+    for idx in range(10):
+        k = 10 + idx
+        vid = f"reel_{k}"
+        rr_edges.append(
+            {
+                "profile_reel_node": {
+                    "node": {
+                        "__typename": "Story",
+                        "id": f"story_{k}",
+                        "post_id": f"post_{k}",
+                        "creation_time": 1700000100 + idx,
+                        "attachments": [
+                            {
+                                "media": {
+                                    "__typename": "Video",
+                                    "id": vid,
+                                    "playable_duration_in_ms": 20000,
+                                    "play_count_reduced": "5K",
+                                    "browser_native_hd_url": f"https://video.example/{vid}_hd.mp4",
+                                }
+                            }
+                        ],
+                    }
+                }
+            }
+        )
+        rr_deferred.append(
+            {
+                "label": "FBReelsMediaTransitionContainer_video$defer$FBReelsFeedbackBar_feedback",
+                "path": ["node", "aggregated_fb_shorts", "edges", idx, "profile_reel_node", "node"],
+                "data": {
+                    "feedback": {
+                        "unified_reactors": {"count": 200 + idx},
+                        "total_comment_count": 20 + idx,
+                        "share_count_reduced": f"{idx + 2}",
+                    }
+                },
+            }
+        )
+    vids2, _ = parse_reels_page(
+        [{"data": {"node": {"aggregated_fb_shorts": {"edges": rr_edges, "page_info": {"has_next_page": False, "end_cursor": "c_r2"}}}}}, *rr_deferred],
+        diagnostics_dir=None,
+    )
+    assert len(vids2) == 10
+    assert all(v.reaction_count is not None and v.comment_count is not None and v.share_count is not None for v in vids2)
+    assert len([*vids1, *vids2]) == 20
+
+    # Verify real 0085 sample if present in repo workspace
+    sample_0085 = Path("samples/0085_ProfileCometAppSectionFeedPaginationQuery.txt")
+    if sample_0085.exists():
+        s_vids, _ = parse_reels_page(sample_0085.read_text(encoding="utf-8", errors="replace"), diagnostics_dir=None)
+        assert len(s_vids) == 10
+        assert all(v.reaction_count is not None and v.comment_count is not None and v.share_count is not None for v in s_vids)
+
+    # Truly absent feedback sets counts_missing_reason and never stores 0
+    absent_vids, _ = parse_reels_page(
+        [{"data": {"node": {"aggregated_fb_shorts": {"edges": [app_section_edges[0]], "page_info": {"has_next_page": False}}}}}],
+        diagnostics_dir=None,
+    )
+    assert len(absent_vids) == 1
+    assert absent_vids[0].reaction_count is None
+    assert absent_vids[0].comment_count is None
+    assert absent_vids[0].share_count is None
+    assert absent_vids[0].counts_missing_reason == "feedback_chunk_absent"
+
+
+def test_late_chunk_feedback_merges_into_jsonl_json_and_sqlite_without_duplicates(tmp_path: Path) -> None:
+    """Late GraphQL feedback response merges into already-saved reels in JSONL, JSON, and SQLite."""
+    from crawler.sections.reels import _extract_reels_from_batches
+
+    cfg = _make_config(tmp_path)
+    pdir = tmp_path / "prof1"
+    pdir.mkdir()
+    store = CheckpointStore(tmp_path / "late_merge.sqlite")
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+    writer = JsonlSectionWriter(pdir / "reels.jsonl", pdir / "reels.json")
+
+    raw_col = ResponseCollector()
+    late_feedback_batch = raw_col._parse_graphql_objects(
+        [
+            {
+                "label": "FBReelsMediaTransitionContainer_video$defer$FBReelsFeedbackBar_feedback",
+                "data": {
+                    "id": "story_r1",
+                    "post_id": "post_r1",
+                    "video": {"id": "r1"},
+                    "feedback": {
+                        "unified_reactors": {"count": 42},
+                        "total_comment_count": 7,
+                        "share_count_reduced": "3",
+                    },
+                },
+            }
+        ],
+        friendly_name=None,
+        doc_id=None,
+        url="https://www.facebook.com/api/graphql/",
+        error_codes=[],
+        error_messages=[],
+    )
+
+    col = FakeCollector()
+    reels_pi_open = PageInfo(
+        has_next_page=True,
+        end_cursor="rc1",
+        connection_key="aggregated_fb_shorts",
+        json_path="aggregated_fb_shorts.page_info",
+        friendly_name="ProfileCometAppSectionFeedPaginationQuery",
+    )
+    reels_pi_end = PageInfo(
+        has_next_page=False,
+        end_cursor="rc2",
+        connection_key="aggregated_fb_shorts",
+        json_path="aggregated_fb_shorts.page_info",
+        friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
+    )
+    col.scroll_script = [
+        [
+            CollectedBatch(
+                source="graphql",
+                videos=[
+                    Video(
+                        id="r1",
+                        is_reel=True,
+                        owner_id="prof1",
+                        counts_missing_reason="feedback_chunk_absent",
+                    )
+                ],
+                page_info=reels_pi_open,
+                page_infos=[reels_pi_open],
+            )
+        ],
+        [late_feedback_batch],
+        [
+            CollectedBatch(
+                source="graphql",
+                videos=[],
+                page_info=reels_pi_end,
+                page_infos=[reels_pi_end],
+            )
+        ],
+        [],
+        [],
+    ]
+    page = FakePage(col)
+    page.reload_scripts = [
+        [
+            [
+                CollectedBatch(
+                    source="graphql",
+                    videos=[Video(id="r1", is_reel=True, owner_id="prof1", reaction_count=42, comment_count=7, share_count=3)],
+                    page_info=reels_pi_end,
+                    page_infos=[reels_pi_end],
+                )
+            ],
+            [],
+        ]
+    ]
+    eng = ScrollEngine(
+        page=page,
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="reels",
+        item_type="reel",
+        section_url="https://www.facebook.com/testbrand/reels/",
+        extract_items=_extract_reels_from_batches,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col),
+        stall_config=cfg.stall,
+        end_confirm_scrolls=2,
+        accepted_connections=("aggregated_fb_shorts",),
+        on_new_item=writer.append,
+        on_merge_item=writer.merge_item,
+        wait_timeout=0.01,
+    )
+    try:
+        res = asyncio.run(eng.run())
+        writer.finalize_json_array()
+        db_items = store.get_items("prof1", "reel")
+    finally:
+        writer.close()
+        store.close()
+
+    assert res.stop_reason == StopReason.END_OF_FEED
+    assert len(db_items) == 1
+    assert db_items[0]["reaction_count"] == 42
+    assert db_items[0]["comment_count"] == 7
+    assert db_items[0]["share_count"] == 3
+    assert db_items[0].get("counts_missing_reason") is None
+
+    jsonl_rows = [json.loads(line) for line in (pdir / "reels.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert len(jsonl_rows) == 1
+    assert jsonl_rows[0]["reaction_count"] == 42
+    json_rows = json.loads((pdir / "reels.json").read_text(encoding="utf-8"))
+    assert len(json_rows) == 1
+    assert json_rows[0]["reaction_count"] == 42
+
+
+def test_repair_mode_reruns_only_reels_and_merges_without_duplicates(tmp_path: Path) -> None:
+    """--repair skips header/posts, re-runs only reels despite END_OF_FEED, and merges without duplicate IDs."""
+    cfg = _make_config(tmp_path)
+    pdir = Path(cfg.paths.output_dir) / "prof1"
+    pdir.mkdir(parents=True)
+    (pdir / "profile.json").write_text(
+        Profile(id="prof1", name="Test Brand", url="https://www.facebook.com/testbrand").model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    (pdir / "posts.jsonl").write_text(Post(id="p1", owner_id="prof1", text="existing post").model_dump_json() + "\n", encoding="utf-8")
+    (pdir / "reels.jsonl").write_text(
+        Video(id="r1", is_reel=True, owner_id="prof1", counts_missing_reason="feedback_chunk_absent").model_dump_json() + "\n",
+        encoding="utf-8",
+    )
+    (pdir / "summary.json").write_text(
+        json.dumps(
+            {
+                "profile_id": "prof1",
+                "profile_key": "prof1",
+                "canonical_url": "https://www.facebook.com/testbrand",
+                "counts": {"posts": 1, "reels": 1, "about": 0},
+                "stop_reasons": {"posts": "END_OF_FEED", "reels": "END_OF_FEED"},
+                "sections": {"posts": {"stop_reason": "END_OF_FEED", "new_items": 1, "total_items": 1, "scrolls": 1, "skipped_done": False, "last_cursor": None}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    store = CheckpointStore(cfg.paths.checkpoint_db)
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand", name="Test Brand")
+    store.upsert_item("prof1", "post", "p1", Post(id="p1", owner_id="prof1", text="existing post"))
+    store.mark_section_done("prof1", "posts", stop_reason="END_OF_FEED")
+    store.upsert_item("prof1", "reel", "r1", Video(id="r1", is_reel=True, owner_id="prof1", counts_missing_reason="feedback_chunk_absent"))
+    store.mark_section_done("prof1", "reels", stop_reason="END_OF_FEED")
+
+    col = FakeCollector()
+    page = FakePage(col)
+    reels_pi = PageInfo(
+        has_next_page=False,
+        end_cursor="rc_repair",
+        connection_key="aggregated_fb_shorts",
+        json_path="aggregated_fb_shorts.page_info",
+        friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
+    )
+    repaired_batch = CollectedBatch(
+        source="graphql",
+        friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
+        videos=[
+            Video(id="r1", is_reel=True, owner_id="prof1", reaction_count=88, comment_count=9, share_count=4),
+            Video(id="r2", is_reel=True, owner_id="prof1", reaction_count=15, comment_count=2, share_count=1),
+        ],
+        page_info=reels_pi,
+        page_infos=[reels_pi],
+    )
+    page.route_scripts["/reels"] = [[repaired_batch], [], []]
+    page.reload_scripts = [[[repaired_batch], []]]
+
+    hum = _OneBatchPerScrollHumanizer(cfg, col)
+    session = FakeSession(page, col, cfg)
+
+    async def noop_sleep(_: float) -> None:
+        return None
+
+    try:
+        exit_code, summaries = asyncio.run(
+            run_crawl(
+                ["https://www.facebook.com/testbrand"],
+                cfg,
+                repair=True,
+                session=session,
+                checkpoint=store,
+                humanizer=hum,
+                end_confirm_scrolls=2,
+                wait_timeout=0.01,
+                sleep_fn=noop_sleep,
+            )
+        )
+    finally:
+        store.close()
+
+    assert exit_code == 0
+    assert len(summaries) == 1
+    assert page.gotos == ["https://www.facebook.com/testbrand/reels/"]
+    reels_rows = [json.loads(line) for line in (pdir / "reels.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert [r["id"] for r in reels_rows] == ["r1", "r2"]
+    assert reels_rows[0]["reaction_count"] == 88
+    assert reels_rows[0].get("counts_missing_reason") is None
+    assert check_consistency_main([str(pdir), "--db", cfg.paths.checkpoint_db]) == 0

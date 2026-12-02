@@ -123,6 +123,7 @@ class Video(BaseModel):
     comment_count: int | None = None
     share_count: int | None = None
     share_count_text: str | None = None
+    counts_missing_reason: str | None = None
 
 
 class Photo(BaseModel):

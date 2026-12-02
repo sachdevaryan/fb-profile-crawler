@@ -15,7 +15,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from crawler.blockdetect import CrawlBlocked, RecoveryAction, StallDetector, check_page_state
-from crawler.checkpoint import CheckpointStore
+from crawler.checkpoint import CheckpointStore, merge_payload_dicts
 from crawler.config import StallConfig
 from crawler.humanize import Humanizer
 from crawler.models import PageInfo
@@ -49,13 +49,16 @@ class SectionResult:
 
 
 class JsonlSectionWriter:
-    """Append-only incremental JSONL writer that materializes a final JSON array cleanly."""
+    """Append-only incremental JSONL writer with late-merge rewrite and final JSON materialization."""
 
     def __init__(self, jsonl_path: Path, final_json_path: Path) -> None:
         self.jsonl_path = jsonl_path
         self.final_json_path = final_json_path
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        self._records_by_id: dict[str, dict[str, Any]] = {}
+        self._anon_records: list[dict[str, Any]] = []
         self._written_ids: set[str] = self._load_existing_ids()
+        self._dirty_rewrite: bool = False
         self._fh = self.jsonl_path.open("a", encoding="utf-8")
 
     def _load_existing_ids(self) -> set[str]:
@@ -70,8 +73,14 @@ class JsonlSectionWriter:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(obj, dict) and obj.get("id"):
-                ids.add(str(obj["id"]))
+            if isinstance(obj, dict):
+                item_id = obj.get("id")
+                if item_id:
+                    sid = str(item_id)
+                    ids.add(sid)
+                    self._records_by_id[sid] = obj
+                else:
+                    self._anon_records.append(obj)
         return ids
 
     def append(self, item: BaseModel) -> None:
@@ -79,22 +88,65 @@ class JsonlSectionWriter:
         item_id = str(getattr(item, "id", ""))
         if item_id and item_id in self._written_ids:
             return
-        self._fh.write(item.model_dump_json() + "\n")
+        serialized = item.model_dump_json()
+        self._fh.write(serialized + "\n")
         self._fh.flush()
         if item_id:
             self._written_ids.add(item_id)
+            self._records_by_id[item_id] = json.loads(serialized)
+
+    def merge_item(self, item: BaseModel | dict[str, Any]) -> bool:
+        """Merge updated fields into an existing JSONL record by ID; schedules rewrite at section end."""
+        incoming = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)
+        item_id = str(incoming.get("id") or "")
+        if not item_id:
+            return False
+        existing = self._records_by_id.get(item_id)
+        if existing is None:
+            line = json.dumps(incoming, ensure_ascii=False, default=str)
+            self._fh.write(line + "\n")
+            self._fh.flush()
+            self._written_ids.add(item_id)
+            self._records_by_id[item_id] = incoming
+            return True
+
+        merged, changed = merge_payload_dicts(existing, incoming)
+        if not changed:
+            return False
+        self._records_by_id[item_id] = merged
+        self._dirty_rewrite = True
+        return True
+
+    def rewrite_jsonl(self) -> None:
+        """Atomically rewrite the JSONL file from deduplicated in-memory records."""
+        if not self._fh.closed:
+            self._fh.flush()
+            self._fh.close()
+        all_items = [*self._records_by_id.values(), *self._anon_records]
+        tmp_path = self.jsonl_path.with_suffix(".jsonl.tmp")
+        with tmp_path.open("w", encoding="utf-8") as tmp_fh:
+            for obj in all_items:
+                tmp_fh.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
+            tmp_fh.flush()
+        tmp_path.replace(self.jsonl_path)
+        self._dirty_rewrite = False
+        self._fh = self.jsonl_path.open("a", encoding="utf-8")
 
     def flush(self) -> None:
         if not self._fh.closed:
             self._fh.flush()
 
     def close(self) -> None:
+        if self._dirty_rewrite:
+            self.rewrite_jsonl()
         if not self._fh.closed:
             self._fh.flush()
             self._fh.close()
 
     def finalize_json_array(self) -> int:
-        """Close the JSONL stream and write a deduplicated final JSON array file."""
+        """Rewrite JSONL if merged, close stream, and write deduplicated final JSON array file."""
+        if self._dirty_rewrite:
+            self.rewrite_jsonl()
         self.close()
         items_by_id: dict[str, dict[str, Any]] = {}
         anon_items: list[dict[str, Any]] = []
@@ -217,6 +269,7 @@ class ScrollEngine:
         end_confirm_reload_max_items: int = 200,
         accepted_connections: tuple[str, ...] | None = None,
         on_new_item: Callable[[BaseModel], None] | None = None,
+        on_merge_item: Callable[[Any], None] | None = None,
         resume: bool = True,
         wait_timeout: float = 4.0,
         sleep_fn: SleepFn = asyncio.sleep,
@@ -239,6 +292,7 @@ class ScrollEngine:
         self.end_confirm_reload_max_items = end_confirm_reload_max_items
         self.accepted_connections = accepted_connections
         self.on_new_item = on_new_item
+        self.on_merge_item = on_merge_item
         self.resume = resume
         self.wait_timeout = wait_timeout
         self._sleep = sleep_fn
@@ -277,6 +331,11 @@ class ScrollEngine:
             )
 
         last_cursor: str | None = resume_state.last_cursor if resume_state else None
+        records_cache: dict[str, dict[str, Any]] = {
+            str(rec["id"]): rec
+            for rec in self.checkpoint.get_items(self.profile_id, self.item_type)
+            if isinstance(rec, dict) and rec.get("id")
+        }
         initial_known_seen = len(seen_ids)
         ff_passed_ids: set[str] = set()
         new_saved = 0
@@ -296,22 +355,38 @@ class ScrollEngine:
 
             items, page_info = self.extract_items(batches)
             batch_new = 0
+            batch_merged = 0
             batch_skipped_seen = 0
             hit_cap = False
 
             for item in items:
-                if self.max_items is not None and len(seen_ids) >= self.max_items:
-                    hit_cap = True
-                    break
                 item_id = str(item.id)
                 if item_id in seen_ids:
                     ff_passed_ids.add(item_id)
                     batch_skipped_seen += 1
+                    incoming_dict = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)
+                    existing_dict = records_cache.get(item_id)
+                    if existing_dict is None:
+                        existing_dict = self.checkpoint.get_item(self.profile_id, self.item_type, item_id)
+                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)
+                    if changed:
+                        if self.on_merge_item is not None:
+                            self.on_merge_item(merged_dict)
+                        self.checkpoint.merge_item(self.profile_id, self.item_type, item_id, merged_dict)
+                        records_cache[item_id] = merged_dict
+                        batch_merged += 1
+                        logger.info("[%s:%s] Merged late fields into existing item id=%s", self.profile_id, self.section_name, item_id)
                     continue
+                if self.max_items is not None and len(seen_ids) >= self.max_items:
+                    hit_cap = True
+                    break
                 if self.on_new_item is not None:
                     self.on_new_item(item)
                 inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)
                 seen_ids.add(item_id)
+                records_cache[item_id] = (
+                    json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)
+                )
                 if inserted:
                     new_saved += 1
                     batch_new += 1
@@ -319,14 +394,15 @@ class ScrollEngine:
                     hit_cap = True
                     break
 
-            if saw_end_flag and batch_new > 0:
-                logger.warning(
-                    "[%s:%s] end signal retracted (new_items=%d after end signal)",
-                    self.profile_id,
-                    self.section_name,
-                    batch_new,
-                )
-                saw_end_flag = False
+            if saw_end_flag and (batch_new > 0 or batch_merged > 0):
+                if batch_new > 0:
+                    logger.warning(
+                        "[%s:%s] end signal retracted (new_items=%d after end signal)",
+                        self.profile_id,
+                        self.section_name,
+                        batch_new,
+                    )
+                    saw_end_flag = False
                 end_confirm_count = 0
                 stall_detector.reset()
 
@@ -357,7 +433,7 @@ class ScrollEngine:
                     saw_end_flag = True
                     end_confirm_count = 0
 
-            return batch_new, batch_skipped_seen, scoped_pi, hit_cap
+            return batch_new, batch_skipped_seen + batch_merged, scoped_pi, hit_cap
 
         def _cap_result() -> SectionResult:
             self.checkpoint.save_cursor(

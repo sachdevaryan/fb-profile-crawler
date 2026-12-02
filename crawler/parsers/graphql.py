@@ -353,12 +353,17 @@ def _as_float(value: Any) -> float | None:
         return None
 
 
-def _edge_index_from_path(path: Any) -> int | None:
-    """Extract the edge index from a Relay deferred-chunk path like [..., 'edges', 2, ...]."""
+def _edge_index_from_path(path: Any, *, after_key: str | None = None) -> int | None:
+    """Extract the edge index from a Relay deferred-chunk path after after_key (or innermost edge)."""
     if not isinstance(path, list):
         return None
-    for idx, token in enumerate(path[:-1]):
-        if token == "edges" and isinstance(path[idx + 1], int):
+    if after_key is not None and after_key in path:
+        start = path.index(after_key) + 1
+        for idx in range(start, len(path) - 1):
+            if path[idx] == "edges" and isinstance(path[idx + 1], int):
+                return path[idx + 1]
+    for idx in range(len(path) - 2, -1, -1):
+        if path[idx] == "edges" and isinstance(path[idx + 1], int):
             return path[idx + 1]
     return None
 
@@ -368,17 +373,71 @@ def _group_deferred_by_edge(
     *,
     path_contains: str | None = None,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Group deferred JSON objects by their parent edge index when present in path."""
+    """Group deferred JSON objects by their parent edge index after path_contains."""
     grouped: dict[int, list[dict[str, Any]]] = {}
     for obj in objs[1:]:
         path = obj.get("path")
         if path_contains is not None:
             if not isinstance(path, list) or path_contains not in path:
                 continue
-        edge_idx = _edge_index_from_path(path)
+        edge_idx = _edge_index_from_path(path, after_key=path_contains)
         if edge_idx is not None:
             grouped.setdefault(edge_idx, []).append(obj)
     return grouped
+
+
+def _group_deferred_by_id(objs: Sequence[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Index deferred chunks by matching video.id, post_id, story id, or feedback.id."""
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for obj in objs[1:]:
+        data = obj.get("data")
+        if not isinstance(data, dict):
+            continue
+        keys: list[str] = []
+        video = data.get("video")
+        if isinstance(video, dict) and video.get("id"):
+            keys.append(str(video["id"]))
+        if data.get("post_id"):
+            keys.append(str(data["post_id"]))
+        if data.get("id"):
+            keys.append(str(data["id"]))
+        fb = data.get("feedback")
+        if isinstance(fb, dict) and fb.get("id"):
+            keys.append(str(fb["id"]))
+        for k in keys:
+            by_id.setdefault(k, []).append(obj)
+    return by_id
+
+
+def _chunks_for_reel_node(
+    reel_node: dict[str, Any],
+    edge_chunks: list[dict[str, Any]],
+    deferred_by_id: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Combine edge-correlated and ID-correlated deferred chunks without duplicates."""
+    merged: list[dict[str, Any]] = []
+    seen_obj_ids: set[int] = set()
+    for ch in edge_chunks:
+        if id(ch) not in seen_obj_ids:
+            seen_obj_ids.add(id(ch))
+            merged.append(ch)
+    lookup_ids: list[str] = []
+    vid = (reel_node.get("video") or {}).get("id") if isinstance(reel_node.get("video"), dict) else None
+    for candidate in (vid, reel_node.get("post_id"), reel_node.get("id")):
+        if candidate:
+            lookup_ids.append(str(candidate))
+    for vn in find_nodes([reel_node], typename="Video"):
+        if vn.get("id"):
+            lookup_ids.append(str(vn["id"]))
+    fb = reel_node.get("feedback")
+    if isinstance(fb, dict) and fb.get("id"):
+        lookup_ids.append(str(fb["id"]))
+    for key in lookup_ids:
+        for ch in deferred_by_id.get(key, ()):
+            if id(ch) not in seen_obj_ids:
+                seen_obj_ids.add(id(ch))
+                merged.append(ch)
+    return merged
 
 
 def _extract_uri(node: Any) -> str | None:
@@ -1074,6 +1133,7 @@ def parse_reels_page(
 
     # 1. ProfileCometAppCollectionReelsRendererPaginationQuery & AppSectionFeed (REELS)
     shorts_deferred = _group_deferred_by_edge(objs, path_contains="aggregated_fb_shorts")
+    deferred_by_id = _group_deferred_by_id(objs)
     reel_entries: list[tuple[dict[str, Any], list[dict[str, Any]], bool]] = []
     seen_nodes: set[int] = set()
 
@@ -1088,14 +1148,16 @@ def parse_reels_page(
             node = prn.get("node") if isinstance(prn, dict) else edge.get("node")
             if isinstance(node, dict):
                 seen_nodes.add(id(node))
-                reel_entries.append((node, shorts_deferred.get(edge_idx, []), True))
+                chunks = _chunks_for_reel_node(node, shorts_deferred.get(edge_idx, []), deferred_by_id)
+                reel_entries.append((node, chunks, True))
 
     for prn_wrap in find_nodes(objs, required_keys=("profile_reel_node",)):
         prn = prn_wrap.get("profile_reel_node")
         node = prn.get("node") if isinstance(prn, dict) else None
         if isinstance(node, dict) and id(node) not in seen_nodes:
             seen_nodes.add(id(node))
-            reel_entries.append((node, [], True))
+            chunks = _chunks_for_reel_node(node, [], deferred_by_id)
+            reel_entries.append((node, chunks, True))
 
     # 2. FBUnifiedVideoRootWithEntrypointQuery: primary obj[0].data.video.creation_story
     root_creation_chunks = [
@@ -1155,7 +1217,30 @@ def parse_reels_page(
         if existing is None:
             videos_by_id[video.id] = video
         else:
-            videos_by_id[video.id] = _merge_models(existing, video)
+            videos_by_id[video.id] = _merge_videos(existing, video)
+
+    # 3b. Standalone late FeedbackBar chunks (feedback arriving in a separate GraphQL response)
+    if not videos_by_id:
+        for obj in objs:
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+            if not isinstance(data, dict):
+                continue
+            has_fb_signal = any(
+                k in data for k in ("feedback", "fb_reel_react_button")
+            ) or "FeedbackBar" in str(obj.get("label") or "")
+            if not has_fb_signal:
+                continue
+            vid = _as_str((data.get("video") or {}).get("id")) if isinstance(data.get("video"), dict) else None
+            post_id = _as_str(data.get("post_id"))
+            target_id = vid or post_id
+            if not target_id:
+                continue
+            fb_video = _extract_reel_video(data, [], default_is_reel=True)
+            if fb_video is not None and any(
+                c is not None for c in (fb_video.reaction_count, fb_video.comment_count, fb_video.share_count)
+            ):
+                existing = videos_by_id.get(fb_video.id)
+                videos_by_id[fb_video.id] = fb_video if existing is None else _merge_videos(existing, fb_video)
 
     # 4. Fallback for generic standalone Video nodes
     if not videos_by_id:
@@ -1192,9 +1277,10 @@ def parse_reels_page(
                 play_count_approx=view_count,
                 view_count=view_count,
                 view_count_text=view_text,
+                counts_missing_reason="feedback_chunk_absent",
             )
             existing = videos_by_id.get(vid)
-            videos_by_id[vid] = candidate if existing is None else _merge_models(existing, candidate)
+            videos_by_id[vid] = candidate if existing is None else _merge_videos(existing, candidate)
 
     if not videos_by_id:
         write_zero_item_diagnostic("parse_reels_page", objs, diagnostics_dir=diagnostics_dir)
@@ -1293,6 +1379,12 @@ def _extract_reel_video(
     created_at = to_utc_datetime(creation_ts)
     text = _extract_story_message(roots)
     is_reel = default_is_reel or bool(permalink and "/reel/" in permalink)
+    if reaction_count is None and comment_count is None and share_count is None:
+        missing_reason: str | None = "feedback_chunk_absent"
+    elif any(c is None for c in (reaction_count, comment_count, share_count)):
+        missing_reason = "partial_feedback_absent"
+    else:
+        missing_reason = None
 
     return Video(
         id=vid,
@@ -1318,6 +1410,7 @@ def _extract_reel_video(
         comment_count=comment_count,
         share_count=share_count,
         share_count_text=share_text,
+        counts_missing_reason=missing_reason,
     )
 
 
@@ -1492,6 +1585,17 @@ def _merge_posts(base: Post, incoming: Post) -> Post:
         merged.reaction_breakdown = {**incoming.reaction_breakdown, **base.reaction_breakdown}
     if base.shared_post is not None and incoming.shared_post is not None:
         merged.shared_post = _merge_models(base.shared_post, incoming.shared_post)
+    return merged
+
+
+def _merge_videos(base: Video, incoming: Video) -> Video:
+    """Merge non-empty Video fields and clear counts_missing_reason once counts are filled."""
+    merged = _merge_models(base, incoming)
+    r, c, s = merged.reaction_count, merged.comment_count, merged.share_count
+    if r is not None and c is not None and s is not None:
+        return merged.model_copy(update={"counts_missing_reason": None})
+    if any(x is not None for x in (r, c, s)):
+        return merged.model_copy(update={"counts_missing_reason": "partial_feedback_absent"})
     return merged
 
 

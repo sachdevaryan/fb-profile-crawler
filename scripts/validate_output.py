@@ -25,6 +25,7 @@ from scripts.check_consistency import (
     resolve_checkpoint_db,
 )
 DEFAULT_REPORT_PATH = REPO_ROOT / "docs" / "OUTPUT_VALIDATION.md"
+DEFAULT_FILL_THRESHOLD = 0.90
 
 FILL_FIELDS: tuple[str, ...] = (
     "text",
@@ -38,6 +39,18 @@ FILL_FIELDS: tuple[str, ...] = (
     "owner",
 )
 
+POSTS_NA_FIELDS: frozenset[str] = frozenset({"duration", "play_count_raw"})
+POSTS_REQUIRED_FIELDS: tuple[str, ...] = (
+    "text",
+    "timestamp",
+    "reaction_count",
+    "comment_count",
+    "share_count",
+    "media_urls",
+    "owner",
+)
+REELS_REQUIRED_FIELDS: tuple[str, ...] = FILL_FIELDS
+
 
 @dataclass(frozen=True)
 class SectionStats:
@@ -50,6 +63,8 @@ class SectionStats:
     duplicate_ids: tuple[str, ...]
     foreign_owner_ids: tuple[str, ...]
     fill_counts: dict[str, int]
+    eligible_counts: dict[str, int]
+    threshold_failures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,6 +87,8 @@ class ProfileValidation:
             and not self.reels.duplicate_ids
             and not self.posts.foreign_owner_ids
             and not self.reels.foreign_owner_ids
+            and not self.posts.threshold_failures
+            and not self.reels.threshold_failures
         )
 
 
@@ -125,17 +142,31 @@ def _record_has_field(rec: dict[str, Any], field: str, section: str) -> bool:
     return False
 
 
+def _is_photo_only_post(rec: dict[str, Any]) -> bool:
+    has_images = bool(
+        rec.get("image_urls")
+        or any(isinstance(a, dict) and a.get("media_type") == "image" for a in (rec.get("media") or []))
+    )
+    has_videos = bool(
+        rec.get("video_urls")
+        or any(isinstance(a, dict) and a.get("media_type") in ("video", "reel") for a in (rec.get("media") or []))
+    )
+    return has_images and not has_videos
+
+
 def _validate_section(
     *,
     section: str,
     jsonl_path: Path,
     expected_count: int,
     allowed_owner_ids: set[str],
+    threshold: float = DEFAULT_FILL_THRESHOLD,
 ) -> SectionStats:
     rows = _read_jsonl(jsonl_path)
     id_counts: Counter[str] = Counter()
     foreign_owners: list[str] = []
     fill_counts = {field: 0 for field in FILL_FIELDS}
+    eligible_counts = {field: len(rows) for field in FILL_FIELDS}
 
     for rec in rows:
         rec_id = str(rec.get("id") or "")
@@ -148,11 +179,28 @@ def _validate_section(
             if allowed_owner_ids and owner_str not in allowed_owner_ids:
                 foreign_owners.append(owner_str)
 
+        has_text = _record_has_field(rec, "text", section)
+        if section == "posts" and not has_text and _is_photo_only_post(rec):
+            eligible_counts["text"] = max(0, eligible_counts["text"] - 1)
+
         for field in FILL_FIELDS:
             if _record_has_field(rec, field, section):
                 fill_counts[field] += 1
 
     duplicates = tuple(sorted(item_id for item_id, cnt in id_counts.items() if cnt > 1))
+    required_fields = POSTS_REQUIRED_FIELDS if section == "posts" else REELS_REQUIRED_FIELDS
+    threshold_failures: list[str] = []
+    if rows:
+        for field in required_fields:
+            denom = eligible_counts[field]
+            if denom <= 0:
+                continue
+            rate = fill_counts[field] / denom
+            if rate < threshold:
+                threshold_failures.append(
+                    f"{section}.{field} ({fill_counts[field]}/{denom} = {rate * 100:.0f}% < {threshold * 100:.0f}%)"
+                )
+
     return SectionStats(
         section=section,
         records=len(rows),
@@ -161,15 +209,21 @@ def _validate_section(
         duplicate_ids=duplicates,
         foreign_owner_ids=tuple(sorted(set(foreign_owners))),
         fill_counts=fill_counts,
+        eligible_counts=eligible_counts,
+        threshold_failures=tuple(threshold_failures),
     )
 
 
-def validate_profile_dir(profile_dir: Path) -> ProfileValidation:
+def validate_profile_dir(
+    profile_dir: Path,
+    *,
+    threshold: float = DEFAULT_FILL_THRESHOLD,
+) -> ProfileValidation:
     """Validate summary.json, posts.jsonl, and reels.jsonl inside a profile directory."""
     summary_path = profile_dir / "summary.json"
     if not summary_path.exists():
-        empty_posts = SectionStats("posts", 0, 0, False, (), (), {f: 0 for f in FILL_FIELDS})
-        empty_reels = SectionStats("reels", 0, 0, False, (), (), {f: 0 for f in FILL_FIELDS})
+        empty_posts = SectionStats("posts", 0, 0, False, (), (), {f: 0 for f in FILL_FIELDS}, {f: 0 for f in FILL_FIELDS})
+        empty_reels = SectionStats("reels", 0, 0, False, (), (), {f: 0 for f in FILL_FIELDS}, {f: 0 for f in FILL_FIELDS})
         return ProfileValidation(
             profile_name=profile_dir.name,
             target_ids=(),
@@ -196,12 +250,14 @@ def validate_profile_dir(profile_dir: Path) -> ProfileValidation:
         jsonl_path=profile_dir / "posts.jsonl",
         expected_count=int(counts.get("posts", 0)),
         allowed_owner_ids=allowed_ids,
+        threshold=threshold,
     )
     reels_stats = _validate_section(
         section="reels",
         jsonl_path=profile_dir / "reels.jsonl",
         expected_count=int(counts.get("reels", 0)),
         allowed_owner_ids=allowed_ids,
+        threshold=threshold,
     )
 
     return ProfileValidation(
@@ -228,32 +284,37 @@ def discover_profile_dirs(target: Path) -> list[Path]:
     return found
 
 
-def _format_pct(numerator: int, denominator: int) -> str:
+def _format_cell(sec: SectionStats, field: str) -> str:
+    if sec.section == "posts" and field in POSTS_NA_FIELDS:
+        return "N/A"
+    numerator = sec.fill_counts[field]
+    denominator = sec.eligible_counts.get(field, sec.records)
     if denominator <= 0:
         return "0/0 (-)"
     pct = (numerator / denominator) * 100.0
     return f"{numerator}/{denominator} ({pct:.0f}%)"
 
 
-def _write_markdown_report(results: list[ProfileValidation], report_path: Path) -> None:
+def _write_markdown_report(results: list[ProfileValidation], report_path: Path, threshold: float) -> None:
     now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     lines = [
         "# Output Validation Report",
         "",
-        f"Generated: {now_str}",
+        f"Generated: {now_str} | Threshold: {threshold * 100:.0f}% (posts text exempt for photo-only posts)",
         "",
         "## Integrity Checks",
         "",
-        "| Profile | Posts (actual/summary) | Posts Dupes | Reels (actual/summary) | Reels Dupes | Foreign Owners | Status |",
-        "| --- | --- | ---: | --- | ---: | ---: | --- |",
+        "| Profile | Posts (actual/summary) | Posts Dupes | Reels (actual/summary) | Reels Dupes | Foreign Owners | Threshold Failures | Status |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | --- |",
     ]
     for item in results:
         foreign_cnt = len(item.posts.foreign_owner_ids) + len(item.reels.foreign_owner_ids)
+        thresh_cnt = len(item.posts.threshold_failures) + len(item.reels.threshold_failures)
         status = "PASS" if item.passed else "FAIL"
         lines.append(
             f"| {item.profile_name} | {item.posts.records}/{item.posts.expected_count} | "
             f"{len(item.posts.duplicate_ids)} | {item.reels.records}/{item.reels.expected_count} | "
-            f"{len(item.reels.duplicate_ids)} | {foreign_cnt} | {status} |"
+            f"{len(item.reels.duplicate_ids)} | {foreign_cnt} | {thresh_cnt} | {status} |"
         )
 
     lines.extend(
@@ -267,8 +328,17 @@ def _write_markdown_report(results: list[ProfileValidation], report_path: Path) 
     )
     for item in results:
         for sec in (item.posts, item.reels):
-            cells = [_format_pct(sec.fill_counts[f], sec.records) for f in FILL_FIELDS]
+            cells = [_format_cell(sec, f) for f in FILL_FIELDS]
             lines.append(f"| {item.profile_name} | {sec.section} | {sec.records} | " + " | ".join(cells) + " |")
+
+    all_failures = [
+        f"{item.profile_name}: {msg}"
+        for item in results
+        for msg in (*item.posts.threshold_failures, *item.reels.threshold_failures)
+    ]
+    if all_failures:
+        lines.extend(["", "## Threshold Failures", ""])
+        lines.extend(f"- {failure}" for failure in all_failures)
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -278,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate crawled profile JSONL and summary.json files.")
     parser.add_argument("target", nargs="?", type=Path, default=Path("output"), help="Profile dir or output root")
     parser.add_argument("--db", type=Path, default=None, help="Optional checkpoints SQLite DB path")
+    parser.add_argument("--threshold", type=float, default=DEFAULT_FILL_THRESHOLD, help="Required fill rate floor (0.0-1.0)")
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
     parser.add_argument("--no-report", action="store_true", help="Do not write Markdown report")
     args = parser.parse_args(argv)
@@ -287,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No profile data directories found under {args.target}")
         return 1
 
-    results = [validate_profile_dir(pdir) for pdir in profile_dirs]
+    results = [validate_profile_dir(pdir, threshold=args.threshold) for pdir in profile_dirs]
     console = Console()
 
     integrity_table = Table(title="Output Validation Summary")
@@ -297,10 +368,12 @@ def main(argv: list[str] | None = None) -> int:
     integrity_table.add_column("Reels (act/sum)", justify="right")
     integrity_table.add_column("Reel Dupes", justify="right")
     integrity_table.add_column("Foreign Owners", justify="right")
+    integrity_table.add_column("Threshold Fails", justify="right")
     integrity_table.add_column("Status", justify="center")
 
     for res in results:
         foreign_cnt = len(res.posts.foreign_owner_ids) + len(res.reels.foreign_owner_ids)
+        thresh_cnt = len(res.posts.threshold_failures) + len(res.reels.threshold_failures)
         badge = "[green]PASS[/green]" if res.passed else "[red bold]FAIL[/red bold]"
         integrity_table.add_row(
             res.profile_name,
@@ -309,6 +382,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{res.reels.records}/{res.reels.expected_count}",
             str(len(res.reels.duplicate_ids)),
             str(foreign_cnt),
+            str(thresh_cnt),
             badge,
         )
     console.print(integrity_table)
@@ -325,9 +399,13 @@ def main(argv: list[str] | None = None) -> int:
                 res.profile_name,
                 sec.section,
                 str(sec.records),
-                *(_format_pct(sec.fill_counts[f], sec.records) for f in FILL_FIELDS),
+                *(_format_cell(sec, f) for f in FILL_FIELDS),
             )
     console.print(fill_table)
+
+    for res in results:
+        for failure in (*res.posts.threshold_failures, *res.reels.threshold_failures):
+            console.print(f"[red bold]THRESHOLD FAIL[/red bold] ({res.profile_name}): {failure}")
 
     db_path = resolve_checkpoint_db(args.target, args.db)
     consistency_results: list[ProfileConsistency] = []
@@ -336,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         print_consistency_table(consistency_results, console=console)
 
     if not args.no_report:
-        _write_markdown_report(results, args.report)
+        _write_markdown_report(results, args.report, args.threshold)
         console.print(f"Wrote {args.report}")
 
     all_ok = all(res.passed for res in results) and all(c.passed for c in consistency_results)

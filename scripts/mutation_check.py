@@ -145,8 +145,8 @@ MUTATIONS: tuple[MutationCase, ...] = (
     MutationCase(
         name="ScrollEngine re-saves seen IDs on resume",
         rel_path="crawler/sections/engine.py",
-        old_text="if item_id in seen_ids:\n                    ff_passed_ids.add(item_id)\n                    batch_skipped_seen += 1\n                    continue",
-        new_text="if item_id in seen_ids:\n                    ff_passed_ids.add(item_id)\n                    batch_skipped_seen += 1",
+        old_text="if item_id in seen_ids:\n                    ff_passed_ids.add(item_id)\n                    batch_skipped_seen += 1",
+        new_text="if False and item_id in seen_ids:\n                    ff_passed_ids.add(item_id)\n                    batch_skipped_seen += 1",
         test_files=("tests/test_scroll_engine.py",),
     ),
     MutationCase(
@@ -154,18 +154,33 @@ MUTATIONS: tuple[MutationCase, ...] = (
         rel_path="crawler/sections/engine.py",
         old_text=(
             "            for item in items:\n"
-            "                if self.max_items is not None and len(seen_ids) >= self.max_items:\n"
-            "                    hit_cap = True\n"
-            "                    break\n"
             "                item_id = str(item.id)\n"
             "                if item_id in seen_ids:\n"
             "                    ff_passed_ids.add(item_id)\n"
             "                    batch_skipped_seen += 1\n"
+            "                    incoming_dict = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)\n"
+            "                    existing_dict = records_cache.get(item_id)\n"
+            "                    if existing_dict is None:\n"
+            "                        existing_dict = self.checkpoint.get_item(self.profile_id, self.item_type, item_id)\n"
+            "                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n"
+            "                    if changed:\n"
+            "                        if self.on_merge_item is not None:\n"
+            "                            self.on_merge_item(merged_dict)\n"
+            "                        self.checkpoint.merge_item(self.profile_id, self.item_type, item_id, merged_dict)\n"
+            "                        records_cache[item_id] = merged_dict\n"
+            "                        batch_merged += 1\n"
+            "                        logger.info(\"[%s:%s] Merged late fields into existing item id=%s\", self.profile_id, self.section_name, item_id)\n"
             "                    continue\n"
+            "                if self.max_items is not None and len(seen_ids) >= self.max_items:\n"
+            "                    hit_cap = True\n"
+            "                    break\n"
             "                if self.on_new_item is not None:\n"
             "                    self.on_new_item(item)\n"
             "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
             "                seen_ids.add(item_id)\n"
+            "                records_cache[item_id] = (\n"
+            "                    json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)\n"
+            "                )\n"
             "                if inserted:\n"
             "                    new_saved += 1\n"
             "                    batch_new += 1\n"
@@ -173,18 +188,33 @@ MUTATIONS: tuple[MutationCase, ...] = (
         ),
         new_text=(
             "            for item in items:\n"
-            "                if self.max_items is not None and len(seen_ids) > self.max_items:\n"
-            "                    hit_cap = True\n"
-            "                    break\n"
             "                item_id = str(item.id)\n"
             "                if item_id in seen_ids:\n"
             "                    ff_passed_ids.add(item_id)\n"
             "                    batch_skipped_seen += 1\n"
+            "                    incoming_dict = json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)\n"
+            "                    existing_dict = records_cache.get(item_id)\n"
+            "                    if existing_dict is None:\n"
+            "                        existing_dict = self.checkpoint.get_item(self.profile_id, self.item_type, item_id)\n"
+            "                    merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n"
+            "                    if changed:\n"
+            "                        if self.on_merge_item is not None:\n"
+            "                            self.on_merge_item(merged_dict)\n"
+            "                        self.checkpoint.merge_item(self.profile_id, self.item_type, item_id, merged_dict)\n"
+            "                        records_cache[item_id] = merged_dict\n"
+            "                        batch_merged += 1\n"
+            "                        logger.info(\"[%s:%s] Merged late fields into existing item id=%s\", self.profile_id, self.section_name, item_id)\n"
             "                    continue\n"
+            "                if self.max_items is not None and len(seen_ids) > self.max_items:\n"
+            "                    hit_cap = True\n"
+            "                    break\n"
             "                if self.on_new_item is not None:\n"
             "                    self.on_new_item(item)\n"
             "                inserted = self.checkpoint.upsert_item(self.profile_id, self.item_type, item_id, item)\n"
             "                seen_ids.add(item_id)\n"
+            "                records_cache[item_id] = (\n"
+            "                    json.loads(item.model_dump_json()) if isinstance(item, BaseModel) else dict(item)\n"
+            "                )\n"
             "                if inserted:\n"
             "                    new_saved += 1\n"
             "                    batch_new += 1\n"
@@ -270,6 +300,20 @@ MUTATIONS: tuple[MutationCase, ...] = (
             "                if self.on_new_item is not None:\n"
             "                    self.on_new_item(item)"
         ),
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="parse_reels_page saves before edge correlation",
+        rel_path="crawler/parsers/graphql.py",
+        old_text="chunks = _chunks_for_reel_node(node, shorts_deferred.get(edge_idx, []), deferred_by_id)",
+        new_text="chunks = []",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine late merge disabled",
+        rel_path="crawler/sections/engine.py",
+        old_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n                    if changed:",
+        new_text="merged_dict, changed = merge_payload_dicts(existing_dict, incoming_dict)\n                    if False and changed:",
         test_files=("tests/test_scroll_engine.py",),
     ),
 )

@@ -328,7 +328,9 @@ class ResponseCollector:
             batch.profiles, batch.page_info = parse_header(objs, diagnostics_dir=None)
         elif find_nodes(objs, required_keys=("timeline_list_feed_units",)):
             batch.posts, batch.page_info = parse_posts_page(objs, diagnostics_dir=None)
-        elif find_nodes(objs, required_keys=("aggregated_fb_shorts",)):
+        elif find_nodes(objs, required_keys=("aggregated_fb_shorts",)) or any(
+            "FeedbackBar" in str(o.get("label") or "") for o in objs
+        ):
             batch.videos, batch.page_info = parse_reels_page(objs, diagnostics_dir=None)
 
         return _finalize_batch()

@@ -16,6 +16,40 @@ def _utc_now_iso() -> str:
     return datetime.now(tz=timezone.utc).isoformat()
 
 
+def merge_payload_dicts(
+    existing: dict[str, Any] | None,
+    incoming: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Fill None/empty fields in existing from incoming and reconcile counts_missing_reason."""
+    if not existing:
+        return dict(incoming), True
+
+    merged = dict(existing)
+    changed = False
+    for key, nxt in incoming.items():
+        if nxt is None:
+            continue
+        cur = merged.get(key)
+        if cur is None or (isinstance(cur, (list, dict)) and not cur and nxt):
+            merged[key] = nxt
+            changed = True
+
+    if any(k in merged for k in ("reaction_count", "comment_count", "share_count", "counts_missing_reason")):
+        r = merged.get("reaction_count")
+        c = merged.get("comment_count")
+        s = merged.get("share_count")
+        if r is not None and c is not None and s is not None:
+            if merged.get("counts_missing_reason") is not None:
+                merged["counts_missing_reason"] = None
+                changed = True
+        elif any(x is not None for x in (r, c, s)):
+            if merged.get("counts_missing_reason") != "partial_feedback_absent":
+                merged["counts_missing_reason"] = "partial_feedback_absent"
+                changed = True
+
+    return merged, changed
+
+
 @dataclass(frozen=True)
 class SectionResumeState:
     """Persisted checkpoint status for a single profile section."""
@@ -261,6 +295,48 @@ class CheckpointStore:
                 (profile_id, item_type, fb_id, serialized, now),
             )
         return cursor.rowcount > 0
+
+    def get_item(self, profile_id: str, item_type: str, fb_id: str) -> dict[str, Any] | None:
+        """Fetch the persisted JSON dict for a single item, if present."""
+        row = self._conn.execute(
+            "SELECT payload_json FROM items WHERE profile_id = ? AND item_type = ? AND fb_id = ? LIMIT 1;",
+            (profile_id, item_type, fb_id),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else None
+
+    def merge_item(
+        self,
+        profile_id: str,
+        item_type: str,
+        fb_id: str,
+        payload: BaseModel | dict[str, Any],
+    ) -> tuple[dict[str, Any], bool]:
+        """Merge non-empty fields from payload into an existing item row (or insert if missing)."""
+        if isinstance(payload, BaseModel):
+            incoming = json.loads(payload.model_dump_json())
+        else:
+            incoming = dict(payload)
+
+        existing = self.get_item(profile_id, item_type, fb_id)
+        if existing is None:
+            inserted = self.upsert_item(profile_id, item_type, fb_id, incoming)
+            return incoming, inserted
+
+        merged, changed = merge_payload_dicts(existing, incoming)
+        if not changed:
+            return existing, False
+
+        serialized = json.dumps(merged, default=str)
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE items
+                SET payload_json = ?
+                WHERE profile_id = ? AND item_type = ? AND fb_id = ?;
+                """,
+                (serialized, profile_id, item_type, fb_id),
+            )
+        return merged, True
 
     def is_item_seen(self, profile_id: str, item_type: str, fb_id: str) -> bool:
         """Check whether an item with the given Facebook ID has already been checkpointed."""
