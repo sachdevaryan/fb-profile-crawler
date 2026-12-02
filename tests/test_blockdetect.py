@@ -87,3 +87,4 @@ def test_stall_detector_recovery_ladder_and_reset() -> None:
     now[0] += 25.0  # Time-based stall trigger
     assert detector.is_stalled() is True
     assert detector.record_scroll(new_items=0, new_responses=0) == RecoveryAction.WAIT
+

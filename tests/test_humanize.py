@@ -111,3 +111,4 @@ async def test_token_bucket_rate_limiter_enforces_rpm_cooldown_and_budget() -> N
     await limiter.acquire()
     with pytest.raises(RateLimitBudgetExceeded):
         await limiter.acquire()
+

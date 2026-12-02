@@ -32,3 +32,4 @@ async def get_active_page(context: BrowserContext) -> Page:
     if context.pages:
         return context.pages[0]
     return await context.new_page()
+

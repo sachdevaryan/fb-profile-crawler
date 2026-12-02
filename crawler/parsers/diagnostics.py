@@ -80,3 +80,4 @@ def write_zero_item_diagnostic(
         logger.warning("Failed to write diagnostic %s: %s", out_path, exc)
         return None
     return out_path
+

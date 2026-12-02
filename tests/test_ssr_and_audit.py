@@ -59,3 +59,4 @@ def test_parse_posts_page_skips_sponsored_ads() -> None:
     ]
     posts, _ = parse_posts_page(payload)
     assert [p.id for p in posts] == ["999002"]
+

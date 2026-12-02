@@ -211,3 +211,4 @@ def test_zero_item_diagnostics_writes_keys_only_without_value_leaks(tmp_path: Pa
         "count": "<int>",
         "flag": "<bool>",
     }
+

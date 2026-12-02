@@ -60,3 +60,4 @@ def test_checkpoint_resume_after_simulated_crash(tmp_path: Path) -> None:
         assert done_state.status == "done"
         assert done_state.stop_reason == "end_of_feed"
         assert done_state.last_cursor == "CURSOR_PAGE_2"
+

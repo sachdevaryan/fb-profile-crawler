@@ -66,3 +66,4 @@ def parse_ssr_blobs(html: str) -> list[dict[str, Any]]:
                     blobs.append(item)
 
     return blobs
+
