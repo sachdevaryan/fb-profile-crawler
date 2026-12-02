@@ -248,3 +248,74 @@ def test_ui_launcher_start_logs_conflict_and_stop(tmp_path: Path) -> None:
     assert parsed["level"] == "WARNING" and parsed["profile"] == "prof1" and parsed["section"] == "reels"
     assert len(launched_cmds) == 1 and "--max-items" in launched_cmds[0]
 
+
+def test_ui_renders_empty_output_and_fixture_states(tmp_path: Path) -> None:
+    """UI HTML template and APIs render cleanly for both an empty output dir and a partial fixture dir."""
+    empty_out = tmp_path / "empty_output"
+    empty_out.mkdir()
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(f"paths:\n  output_dir: {empty_out}\n", encoding="utf-8")
+
+    server_empty = create_server(host="127.0.0.1", port=0, repo_root=tmp_path, output_dir=empty_out, config_path=cfg_path)
+    t1 = threading.Thread(target=server_empty.serve_forever, daemon=True)
+    t1.start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server_empty.server_address[1]}", timeout=5.0) as client:
+            html_res = client.get("/")
+            assert html_res.status_code == 200
+            for expected in (
+                "FB Profile Crawler",
+                "No crawled profiles in output yet",
+                "Not crawled yet.",
+                "Known gaps",
+                "No caption",
+                "Stall level:",
+                "Stop reason:",
+            ):
+                assert expected in html_res.text
+            ov_empty = client.get("/api/overview")
+            assert ov_empty.status_code == 200
+            assert ov_empty.json()["totals"]["profiles"] == 0
+            assert ov_empty.json()["profiles"] == []
+    finally:
+        server_empty.shutdown()
+        server_empty.server_close()
+
+    # Fixture directory with missing avatar/cover, uncaught sections, and uncaptioned reel
+    fix_out = tmp_path / "fixture_output"
+    pdir = fix_out / "prof_partial"
+    pdir.mkdir(parents=True)
+    (pdir / "profile.json").write_text(json.dumps({"id": "prof_partial", "name": "Quiet Archive"}), encoding="utf-8")
+    (pdir / "reels.jsonl").write_text(json.dumps({"id": "reel_no_cap"}) + "\n", encoding="utf-8")
+    (pdir / "summary.json").write_text(
+        json.dumps(
+            {
+                "profile_id": "prof_partial",
+                "availability": "OK",
+                "counts": {"reels": 1},
+                "stop_reasons": {"reels": "CAP"},
+                "gaps": ["reels.reaction_count missing on 1/1 items"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    server_fix = create_server(host="127.0.0.1", port=0, repo_root=tmp_path, output_dir=fix_out, config_path=cfg_path)
+    t2 = threading.Thread(target=server_fix.serve_forever, daemon=True)
+    t2.start()
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server_fix.server_address[1]}", timeout=5.0) as client:
+            assert client.get("/").status_code == 200
+            ov = client.get("/api/overview").json()
+            assert ov["totals"]["profiles"] == 1
+            detail = client.get("/api/profiles/prof_partial").json()
+            assert detail["card"]["profile_photo_local_url"] is None
+            assert detail["card"]["cover_photo_local_url"] is None
+            assert detail["summary"]["gaps"] == ["reels.reaction_count missing on 1/1 items"]
+            reels = client.get("/api/profiles/prof_partial/reels").json()
+            assert reels["total"] == 1 and reels["items"][0]["id"] == "reel_no_cap"
+    finally:
+        server_fix.shutdown()
+        server_fix.server_close()
+
+
