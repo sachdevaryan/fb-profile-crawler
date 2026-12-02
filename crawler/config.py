@@ -32,8 +32,8 @@ class CooldownConfig(BaseModel):
 class ScrollDelayConfig(BaseModel):
     """Log-normal dwell delay parameters after scroll actions in seconds."""
 
-    min_s: float = Field(default=0.8, gt=0)
-    median_s: float = Field(default=2.2, gt=0)
+    min_s: float = Field(default=3.0, gt=0)
+    median_s: float = Field(default=4.5, gt=0)
     max_s: float = Field(default=12.0, gt=0)
     sigma: float = Field(default=0.45, ge=0)
 
@@ -75,6 +75,7 @@ class LimitsConfig(BaseModel):
     per_profile_cooldown_seconds: float = Field(default=180.0, ge=0)
     daily_action_budget: int = Field(default=2500, ge=1)
     max_scrolls_per_section: int = Field(default=400, ge=1)
+    end_confirm_scrolls: int = Field(default=6, ge=1)
     media_concurrency: int = Field(default=3, ge=1)
 
 

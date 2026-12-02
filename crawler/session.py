@@ -27,6 +27,7 @@ from crawler.models import (
     Video,
 )
 from crawler.parsers.graphql import (
+    extract_all_page_infos,
     find_nodes,
     parse_about,
     parse_header,
@@ -63,6 +64,7 @@ class CollectedBatch:
     photos: list[Photo] = field(default_factory=list)
     owner_ref: OwnerRef | None = None
     page_info: PageInfo = field(default_factory=PageInfo)
+    page_infos: list[PageInfo] = field(default_factory=list)
     error_codes: list[int] = field(default_factory=list)
     error_messages: list[str] = field(default_factory=list)
 
@@ -220,6 +222,11 @@ class ResponseCollector:
         owner_ref = parse_video_owner(blobs)
 
         best_pi = next((pi for pi in (post_pi, video_pi, photo_pi, page_info) if pi.end_cursor or pi.has_next_page), page_info)
+        tagged_infos = [
+            pi.model_copy(update={"friendly_name": pi.friendly_name or "ssr"})
+            for pi in (post_pi, video_pi, photo_pi, page_info)
+            if pi.end_cursor or pi.has_next_page or pi.connection_key or pi.json_path
+        ]
         batch = CollectedBatch(
             source="ssr",
             url=url,
@@ -229,7 +236,8 @@ class ResponseCollector:
             videos=videos,
             photos=photos,
             owner_ref=owner_ref,
-            page_info=best_pi,
+            page_info=best_pi.model_copy(update={"friendly_name": best_pi.friendly_name or "ssr"}),
+            page_infos=tagged_infos,
         )
         self.responses_seen += 1
         self._record_new_ids(batch)
@@ -255,18 +263,34 @@ class ResponseCollector:
         )
         fname = friendly_name or ""
 
+        def _finalize_batch() -> CollectedBatch:
+            source_tag = friendly_name or "graphql"
+            if batch.page_info.friendly_name is None and (
+                batch.page_info.end_cursor is not None
+                or batch.page_info.has_next_page
+                or batch.page_info.connection_key is not None
+                or batch.page_info.json_path is not None
+            ):
+                batch.page_info = batch.page_info.model_copy(update={"friendly_name": source_tag})
+            all_tagged = extract_all_page_infos(objs, friendly_name=source_tag)
+            if all_tagged:
+                batch.page_infos = all_tagged
+            elif batch.page_info.json_path or batch.page_info.connection_key or batch.page_info.end_cursor is not None:
+                batch.page_infos = [batch.page_info]
+            return batch
+
         if fname == "ProfileCometHeaderQuery":
             batch.profiles, batch.page_info = parse_header(objs)
-            return batch
+            return _finalize_batch()
 
         if fname == "ProfileCometAboutAppSectionQuery":
             batch.about, batch.page_info = parse_about(objs)
-            return batch
+            return _finalize_batch()
 
         if fname in ("ProfileCometTimelineFeedQuery", "ProfileCometTimelineFeedRefetchQuery"):
             batch.profiles, _ = parse_header(objs, diagnostics_dir=None)
             batch.posts, batch.page_info = parse_posts_page(objs)
-            return batch
+            return _finalize_batch()
 
         if fname in (
             "ProfileCometAppCollectionReelsRendererPaginationQuery",
@@ -275,17 +299,17 @@ class ResponseCollector:
         ):
             batch.videos, batch.page_info = parse_reels_page(objs)
             batch.owner_ref = parse_video_owner(objs)
-            return batch
+            return _finalize_batch()
 
         if fname == "ProfileCometAppCollectionPhotosRendererPaginationQuery":
             batch.photos, batch.page_info = parse_photos_page(objs)
-            return batch
+            return _finalize_batch()
 
         if fname == "ProfileCometTilesFeedPaginationQuery":
             batch.about, about_pi = parse_about(objs, diagnostics_dir=None)
             batch.photos, photo_pi = parse_photos_page(objs, diagnostics_dir=None)
             batch.page_info = photo_pi if photo_pi.end_cursor else about_pi
-            return batch
+            return _finalize_batch()
 
         if fname == "ProfileCometAppSectionFeedPaginationQuery":
             section_types = {
@@ -297,7 +321,7 @@ class ResponseCollector:
                 batch.videos, batch.page_info = parse_reels_page(objs)
             elif "PHOTOS" in section_types:
                 batch.photos, batch.page_info = parse_photos_page(objs)
-            return batch
+            return _finalize_batch()
 
         # Generic fallback when friendly_name is absent or unrecognized
         if find_nodes(objs, required_keys=("profile_header_renderer",)):
@@ -307,7 +331,7 @@ class ResponseCollector:
         elif find_nodes(objs, required_keys=("aggregated_fb_shorts",)):
             batch.videos, batch.page_info = parse_reels_page(objs, diagnostics_dir=None)
 
-        return batch
+        return _finalize_batch()
 
 
 @dataclass

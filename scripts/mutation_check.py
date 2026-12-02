@@ -192,6 +192,39 @@ MUTATIONS: tuple[MutationCase, ...] = (
         ),
         test_files=("tests/test_scroll_engine.py",),
     ),
+    MutationCase(
+        name="ScrollEngine accepts unscoped PageInfo",
+        rel_path="crawler/sections/engine.py",
+        old_text=(
+            'def is_page_info_scoped(pi: PageInfo, accepted_connections: tuple[str, ...] | None) -> bool:\n'
+            '    """Return True if PageInfo belongs to one of the section\'s accepted connections."""\n'
+            '    if not accepted_connections:\n'
+            '        return True'
+        ),
+        new_text=(
+            'def is_page_info_scoped(pi: PageInfo, accepted_connections: tuple[str, ...] | None) -> bool:\n'
+            '    """Return True if PageInfo belongs to one of the section\'s accepted connections."""\n'
+            '    return True\n'
+            '    if not accepted_connections:\n'
+            '        return True'
+        ),
+        test_files=("tests/test_scroll_engine.py",),
+    ),
+    MutationCase(
+        name="ScrollEngine skips END_OF_FEED confirmation pass",
+        rel_path="crawler/sections/engine.py",
+        old_text=(
+            "                            confirmed_eof, confirm_cap = await self._run_confirmation_pass(\n"
+            "                                consume_fn=consume,\n"
+            "                                stall_detector=stall_detector,\n"
+            "                                seen_ids=seen_ids,\n"
+            "                                get_cursor=lambda: last_cursor,\n"
+            "                                previous_scrolls=scrolls,\n"
+            "                            )"
+        ),
+        new_text="                            confirmed_eof, confirm_cap = True, False",
+        test_files=("tests/test_scroll_engine.py",),
+    ),
 )
 
 

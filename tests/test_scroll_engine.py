@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,13 +18,16 @@ from crawler.config import (
     LimitsConfig,
     PacingConfig,
     PathsConfig,
+    ScrollDelayConfig,
     StallConfig,
 )
 from crawler.humanize import Humanizer
 from crawler.main import run_crawl
 from crawler.models import PageInfo, Post, Profile, Video
-from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, StopReason
-from crawler.session import CollectedBatch
+from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, StopReason, select_scoped_page_info
+from crawler.sections.header import crawl_header
+from crawler.session import CollectedBatch, ResponseCollector
+from scripts.validate_output import main as validate_output_main
 
 
 class FakeMouse:
@@ -99,6 +103,7 @@ class FakePage:
         self._on_scroll_step = on_scroll_step
         self._on_action = on_action
         self.route_scripts: dict[str, list[list[CollectedBatch]]] = {}
+        self.reload_scripts: list[list[list[CollectedBatch]]] = []
         self.mouse = FakeMouse(on_wheel=self._handle_wheel)
 
     def _handle_wheel(self, delta: int) -> None:
@@ -127,6 +132,11 @@ class FakePage:
         self.reloads += 1
         if self._on_action is not None:
             self._on_action("reload")
+        if self.reload_scripts:
+            next_script = self.reload_scripts.pop(0)
+            self.collector.scroll_script = list(next_script)
+            self.collector._scroll_idx = 0
+            self.collector.push_for_scroll()
 
     async def inner_text(self, selector: str) -> str:
         return self._text
@@ -183,7 +193,15 @@ def _make_humanizer(cfg: CrawlerConfig) -> Humanizer:
     return Humanizer(pacing=cfg.pacing, seed=42, rate_limiter=None, sleep_fn=noop_sleep)
 
 
-def _post_batch(post_ids: list[str], *, has_next_page: bool, end_cursor: str | None) -> CollectedBatch:
+def _post_batch(
+    post_ids: list[str],
+    *,
+    has_next_page: bool,
+    end_cursor: str | None,
+    connection_key: str | None = "timeline_list_feed_units",
+    json_path: str | None = "node.timeline_list_feed_units.page_info",
+    friendly_name: str | None = "ProfileCometTimelineFeedRefetchQuery",
+) -> CollectedBatch:
     posts = [
         Post(
             id=pid,
@@ -194,11 +212,19 @@ def _post_batch(post_ids: list[str], *, has_next_page: bool, end_cursor: str | N
         )
         for pid in post_ids
     ]
+    pi = PageInfo(
+        has_next_page=has_next_page,
+        end_cursor=end_cursor,
+        connection_key=connection_key,
+        json_path=json_path,
+        friendly_name=friendly_name,
+    )
     return CollectedBatch(
         source="graphql",
-        friendly_name="ProfileCometTimelineFeedRefetchQuery",
+        friendly_name=friendly_name,
         posts=posts,
-        page_info=PageInfo(has_next_page=has_next_page, end_cursor=end_cursor),
+        page_info=pi,
+        page_infos=[pi],
     )
 
 
@@ -249,13 +275,13 @@ class _OneBatchPerScrollHumanizer(Humanizer):
 
 
 def test_end_of_feed_requires_confirmation_scrolls_and_late_item_resets(tmp_path: Path) -> None:
-    """END_OF_FEED requires has_next_page=False PLUS N confirmation scrolls; late item resets counter."""
+    """END_OF_FEED requires scoped has_next=False + N confirm scrolls + reload fast-forward."""
     cfg = _make_config(tmp_path)
     store = CheckpointStore(tmp_path / "eof.sqlite")
     store.upsert_profile("prof1", url="https://www.facebook.com/testbrand", name="Test Brand")
 
     try:
-        # Case A: batch on scroll 1 sets has_next_page=False -> needs 2 more empty scrolls (total 3)
+        # Case A: batch on scroll 1 sets has_next_page=False -> 2 empty confirm scrolls + reload confirm
         collector = FakeCollector()
         collector.scroll_script = [
             [_post_batch(["p1", "p2"], has_next_page=False, end_cursor="c1")],
@@ -263,6 +289,12 @@ def test_end_of_feed_requires_confirmation_scrolls_and_late_item_resets(tmp_path
             [],
         ]
         page = FakePage(collector)
+        page.reload_scripts = [
+            [
+                [_post_batch(["p1", "p2"], has_next_page=False, end_cursor="c1")],
+                [],
+            ]
+        ]
         hum = _OneBatchPerScrollHumanizer(cfg, collector)
         engine = ScrollEngine(
             page=page,
@@ -276,18 +308,20 @@ def test_end_of_feed_requires_confirmation_scrolls_and_late_item_resets(tmp_path
             humanizer=hum,
             stall_config=cfg.stall,
             end_confirm_scrolls=2,
+            accepted_connections=("timeline_list_feed_units",),
             wait_timeout=0.01,
         )
         res = asyncio.run(engine.run())
         assert res.stop_reason == StopReason.END_OF_FEED
         assert res.total_items == 2
         assert res.scrolls == 3
+        assert page.reloads == 1
         state = store.get_resume_state("prof1", "posts")
         assert state is not None
         assert state.status == "done"
         assert state.stop_reason == "END_OF_FEED"
 
-        # Case B: late item arrives on confirm scroll 1, forcing 2 fresh confirm scrolls after it
+        # Case B: late item arrives on confirm scroll 1, forcing 2 fresh confirm scrolls + reload confirm
         collector_b = FakeCollector()
         collector_b.scroll_script = [
             [_post_batch(["b1"], has_next_page=False, end_cursor="cb1")],
@@ -297,6 +331,12 @@ def test_end_of_feed_requires_confirmation_scrolls_and_late_item_resets(tmp_path
             [],
         ]
         page_b = FakePage(collector_b)
+        page_b.reload_scripts = [
+            [
+                [_post_batch(["b1", "b2"], has_next_page=False, end_cursor="cb2")],
+                [],
+            ]
+        ]
         hum_b = _OneBatchPerScrollHumanizer(cfg, collector_b)
         engine_b = ScrollEngine(
             page=page_b,
@@ -310,6 +350,7 @@ def test_end_of_feed_requires_confirmation_scrolls_and_late_item_resets(tmp_path
             humanizer=hum_b,
             stall_config=cfg.stall,
             end_confirm_scrolls=2,
+            accepted_connections=("timeline_list_feed_units",),
             wait_timeout=0.01,
         )
         store.upsert_profile("prof_late", url="https://www.facebook.com/testbrand")
@@ -317,6 +358,7 @@ def test_end_of_feed_requires_confirmation_scrolls_and_late_item_resets(tmp_path
         assert res_b.stop_reason == StopReason.END_OF_FEED
         assert res_b.total_items == 2
         assert res_b.scrolls == 5
+        assert page_b.reloads == 1
     finally:
         store.close()
 
@@ -633,19 +675,48 @@ def test_main_end_to_end_offline_outputs_and_summary(tmp_path: Path) -> None:
         [
             CollectedBatch(
                 source="graphql",
+                friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
                 videos=[Video(id="r1", is_reel=True, play_count_raw="100"), Video(id="r2", is_reel=True, play_count_raw="200")],
-                page_info=PageInfo(has_next_page=False, end_cursor="rc1"),
+                page_info=PageInfo(
+                    has_next_page=False,
+                    end_cursor="rc1",
+                    connection_key="aggregated_fb_shorts",
+                    json_path="aggregated_fb_shorts.page_info",
+                    friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
+                ),
             )
         ],
         [],
         [],
     ]
 
-    # Timeline scroll batches after landing post p1
     col.scroll_script = [
         [_post_batch(["p2"], has_next_page=False, end_cursor="c2")],
         [],
         [],
+    ]
+    page.reload_scripts = [
+        [
+            [_post_batch(["p1", "p2"], has_next_page=False, end_cursor="c2")],
+            [],
+        ],
+        [
+            [
+                CollectedBatch(
+                    source="graphql",
+                    friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
+                    videos=[Video(id="r1", is_reel=True, play_count_raw="100"), Video(id="r2", is_reel=True, play_count_raw="200")],
+                    page_info=PageInfo(
+                        has_next_page=False,
+                        end_cursor="rc1",
+                        connection_key="aggregated_fb_shorts",
+                        json_path="aggregated_fb_shorts.page_info",
+                        friendly_name="ProfileCometAppCollectionReelsRendererPaginationQuery",
+                    ),
+                )
+            ],
+            [],
+        ],
     ]
     hum = _OneBatchPerScrollHumanizer(cfg, col)
     session = FakeSession(page, col, cfg)
@@ -661,6 +732,7 @@ def test_main_end_to_end_offline_outputs_and_summary(tmp_path: Path) -> None:
                 session=session,
                 checkpoint=store,
                 humanizer=hum,
+                end_confirm_scrolls=2,
                 wait_timeout=0.01,
                 sleep_fn=noop_sleep,
             )
@@ -734,3 +806,289 @@ def test_main_keyboard_interrupt_flushes_jsonl_and_exits_cleanly(tmp_path: Path)
         assert summary["stop_reasons"]["posts"] == "INTERRUPTED"
     finally:
         store.close()
+
+
+def test_scoped_page_info_ignores_foreign_and_replays_live_retraction_pattern(tmp_path: Path, caplog: Any) -> None:
+    """Replay live false-end pattern: foreign/unscoped PageInfo ignored, retraction logged, waits for full confirmation."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(tmp_path / "scoped.sqlite")
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+
+    # Verify ResponseCollector tags friendly_name + json_path on PageInfo accurately
+    raw_collector = ResponseCollector()
+    sample_payload = [
+        {
+            "data": {
+                "node": {
+                    "timeline_list_feed_units": {
+                        "edges": [],
+                        "page_info": {"has_next_page": False, "end_cursor": "tl_end"},
+                    },
+                    "feedback": {
+                        "comments": {
+                            "page_info": {"has_next_page": False, "end_cursor": "cmt_end"},
+                        }
+                    },
+                }
+            }
+        }
+    ]
+    gql_batch = raw_collector._parse_graphql_objects(
+        sample_payload,
+        friendly_name="ProfileCometTimelineFeedRefetchQuery",
+        doc_id="123",
+        url="https://www.facebook.com/api/graphql/",
+        error_codes=[],
+        error_messages=[],
+    )
+    assert gql_batch.page_info.friendly_name == "ProfileCometTimelineFeedRefetchQuery"
+    assert gql_batch.page_info.connection_key == "timeline_list_feed_units"
+    assert gql_batch.page_info.json_path is not None
+    assert "timeline_list_feed_units.page_info" in gql_batch.page_info.json_path
+
+    # Foreign and unscoped PageInfo must be ignored by select_scoped_page_info
+    foreign_batch = _post_batch([], has_next_page=False, end_cursor="cmt1", connection_key="comments", json_path="feedback.comments.page_info")
+    unscoped_batch = _post_batch([], has_next_page=False, end_cursor="raw1", connection_key=None, json_path=None, friendly_name=None)
+    assert select_scoped_page_info([foreign_batch, unscoped_batch], accepted_connections=("timeline_list_feed_units",)) is None
+
+    # Live failure pattern replay: (new, foreign false, 6 quiet scrolls while waitng, new, scoped false, 6 empty, reload confirm)
+    col = FakeCollector()
+    col.scroll_script = [
+        # 1: new + scoped has_next=True
+        [_post_batch(["p1", "p2"], has_next_page=True, end_cursor="c1")],
+        # 2: new + foreign comments.page_info has_next=False -> MUST BE IGNORED
+        [_post_batch(["p3"], has_next_page=False, end_cursor="cmt1", connection_key="comments", json_path="feedback.comments.page_info")],
+        # 3: unscoped PageInfo has_next=False -> MUST BE IGNORED
+        [_post_batch([], has_next_page=False, end_cursor="unscoped1", connection_key=None, json_path=None, friendly_name=None)],
+        # 4: scoped timeline_list_feed_units has_next=False -> starts end confirmation
+        [_post_batch([], has_next_page=False, end_cursor="c2")],
+        [],
+        [],
+        [],
+        # 8: new post arrives! Must retract end signal cleanly
+        [_post_batch(["p4"], has_next_page=True, end_cursor="c3")],
+        # 9: new post + scoped has_next=False again
+        [_post_batch(["p5"], has_next_page=False, end_cursor="c4")],
+        # 10..15: 6 empty confirmation scrolls
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    ]
+    page = FakePage(col)
+    page.reload_scripts = [
+        [
+            [_post_batch(["p1", "p2", "p3", "p4", "p5"], has_next_page=False, end_cursor="c4")],
+            [],
+        ]
+    ]
+    hum = _OneBatchPerScrollHumanizer(cfg, col)
+    eng = ScrollEngine(
+        page=page,
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=hum,
+        stall_config=StallConfig(
+            max_stagnant_scrolls=10,
+            max_wait_retries=1,
+            max_jiggle_retries=1,
+            max_reload_retries=1,
+            max_renavigate_retries=1,
+        ),
+        end_confirm_scrolls=cfg.limits.end_confirm_scrolls,
+        accepted_connections=("timeline_list_feed_units",),
+        wait_timeout=0.01,
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            res = asyncio.run(eng.run())
+    finally:
+        store.close()
+
+    assert res.stop_reason == StopReason.END_OF_FEED
+    assert res.total_items == 5
+    assert page.reloads == 1
+    assert any("end signal retracted" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_confirmation_pass_retracts_on_unseen_id_and_ends_only_after_clean_pass(tmp_path: Path, caplog: Any) -> None:
+    """END_OF_FEED must wait for 6 empty confirm scrolls AND a reload+fast-forward pass finding no unseen ids."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(tmp_path / "conf_pass.sqlite")
+    store.upsert_profile("prof1", url="https://www.facebook.com/testbrand")
+
+    col = FakeCollector()
+    col.scroll_script = [
+        [_post_batch(["p1", "p2"], has_next_page=False, end_cursor="c1")],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        # Resumed scrolls after reload #1 surfaced p3 and retracted end signal:
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    ]
+    page = FakePage(col)
+    page.reload_scripts = [
+        # Confirmation pass #1 finds unseen p3 during fast-forward -> retracts!
+        [
+            [_post_batch(["p1", "p2"], has_next_page=True, end_cursor="c1")],
+            [_post_batch(["p3"], has_next_page=False, end_cursor="c2")],
+        ],
+        # Confirmation pass #2 sees only seen p1..p3 and empty follow-up -> confirms END_OF_FEED!
+        [
+            [_post_batch(["p1", "p2", "p3"], has_next_page=False, end_cursor="c2")],
+            [],
+        ],
+    ]
+    eng = ScrollEngine(
+        page=page,
+        collector=col,
+        checkpoint=store,
+        profile_id="prof1",
+        section_name="posts",
+        item_type="post",
+        section_url="https://www.facebook.com/testbrand",
+        extract_items=_extract_posts,
+        humanizer=_OneBatchPerScrollHumanizer(cfg, col),
+        stall_config=cfg.stall,
+        end_confirm_scrolls=6,
+        accepted_connections=("timeline_list_feed_units",),
+        wait_timeout=0.01,
+    )
+    try:
+        with caplog.at_level(logging.WARNING):
+            res = asyncio.run(eng.run())
+    finally:
+        store.close()
+
+    assert res.stop_reason == StopReason.END_OF_FEED
+    assert res.total_items == 3
+    assert page.reloads == 2
+    assert any("end signal retracted" in rec.message and rec.levelno == logging.WARNING for rec in caplog.records)
+
+
+def test_humanizer_enforces_scroll_delay_min_gap_and_logs_actual_gap(caplog: Any) -> None:
+    """Humanizer enforces scroll_delay.min_s >= 3s between scrolls and logs actual gap."""
+    clock = [100.0]
+    sleeps: list[float] = []
+
+    def now_fn() -> float:
+        return clock[0]
+
+    async def sleep_fn(secs: float) -> None:
+        sleeps.append(secs)
+        clock[0] += secs
+
+    pacing = PacingConfig(
+        scroll_delay=ScrollDelayConfig(min_s=3.0, median_s=3.0, max_s=4.0, sigma=0.0),
+        back_scroll_probability=0.0,
+        scroll_min_px=400,
+        scroll_max_px=400,
+    )
+    hum = Humanizer(pacing=pacing, seed=7, rate_limiter=None, sleep_fn=sleep_fn, now_fn=now_fn)
+    dummy_page = FakePage(FakeCollector())
+
+    async def run_two_scrolls() -> None:
+        await hum.human_scroll(dummy_page)
+        # Rewind virtual clock since previous dwell to simulate fast external response (< 3s since last scroll)
+        hum._last_scroll_at = clock[0] - 0.5
+        await hum.human_scroll(dummy_page)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run_two_scrolls())
+
+    assert any(abs(s - 2.5) < 1e-6 for s in sleeps)
+    assert any("Scroll gap:" in rec.message and "min_s=3.00s" in rec.message for rec in caplog.records)
+
+
+def test_header_log_sanitizes_control_chars_and_logs_clean_source(tmp_path: Path, caplog: Any) -> None:
+    """Header logging cleans control characters in profile name and emits clean source=ssr+graphql."""
+    cfg = _make_config(tmp_path)
+    store = CheckpointStore(cfg.paths.checkpoint_db)
+    col = FakeCollector()
+    col.push(CollectedBatch(source="ssr", profiles=[Profile(id="prof1", name="Test\r\nBrand", url="https://www.facebook.com/testbrand")]))
+    col.push(CollectedBatch(source="graphql", profiles=[Profile(id="prof1", name="Test\r\nBrand", category="Media")]))
+    page = FakePage(col)
+    session = FakeSession(page, col, cfg)
+
+    from crawler.resolver import ProfileTarget, UrlKind
+
+    target = ProfileTarget(
+        input_url="https://www.facebook.com/testbrand",
+        canonical_url="https://www.facebook.com/testbrand",
+        kind=UrlKind.VANITY_PROFILE,
+        profile_id="prof1",
+        slug="testbrand",
+        source="url",
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            res = asyncio.run(
+                crawl_header(
+                    target,
+                    session,
+                    store,
+                    output_dir=Path(cfg.paths.output_dir),
+                    humanizer=_make_humanizer(cfg),
+                )
+            )
+    finally:
+        store.close()
+
+    assert res.source == "ssr+graphql"
+    header_logs = [rec.message for rec in caplog.records if ":header]" in rec.message]
+    assert any("name=Test Brand source=ssr+graphql" in msg for msg in header_logs)
+    assert all("source=  =" not in msg for msg in header_logs)
+
+
+def test_validate_output_checks_duplicates_counts_and_foreign_owners(tmp_path: Path) -> None:
+    """scripts/validate_output.py passes valid output and exits non-zero on dupes, count mismatch, or foreign owner."""
+    pdir = tmp_path / "prof1"
+    pdir.mkdir()
+    (pdir / "summary.json").write_text(
+        json.dumps({"profile_id": "prof1", "profile_key": "prof1", "counts": {"posts": 1, "reels": 1}}),
+        encoding="utf-8",
+    )
+    (pdir / "posts.jsonl").write_text(
+        json.dumps({"id": "p1", "owner_id": "prof1", "text": "hello", "created_at": "2025-01-01T00:00:00Z", "reaction_count": 5}) + "\n",
+        encoding="utf-8",
+    )
+    (pdir / "reels.jsonl").write_text(
+        json.dumps({"id": "r1", "owner_id": "prof1", "play_count_raw": "1K", "duration_ms": 15000}) + "\n",
+        encoding="utf-8",
+    )
+    report_path = tmp_path / "OUTPUT_VALIDATION.md"
+    assert validate_output_main([str(pdir), "--report", str(report_path)]) == 0
+    assert report_path.exists()
+
+    # Foreign owner -> non-zero
+    (pdir / "posts.jsonl").write_text(
+        json.dumps({"id": "p1", "owner_id": "other_profile"}) + "\n",
+        encoding="utf-8",
+    )
+    assert validate_output_main([str(pdir), "--no-report"]) != 0
+
+    # Duplicate id -> non-zero
+    (pdir / "posts.jsonl").write_text(
+        json.dumps({"id": "p1", "owner_id": "prof1"}) + "\n" + json.dumps({"id": "p1", "owner_id": "prof1"}) + "\n",
+        encoding="utf-8",
+    )
+    assert validate_output_main([str(pdir), "--no-report"]) != 0
+
+    # Count mismatch -> non-zero
+    (pdir / "posts.jsonl").write_text("", encoding="utf-8")
+    assert validate_output_main([str(pdir), "--no-report"]) != 0

@@ -200,11 +200,14 @@ class Humanizer:
         rng: random.Random | None = None,
         rate_limiter: TokenBucketRateLimiter | None = None,
         sleep_fn: SleepFn = asyncio.sleep,
+        now_fn: NowFn = time.monotonic,
     ) -> None:
         self.pacing = pacing or PacingConfig()
         self.rng = rng if rng is not None else random.Random(seed)
         self.rate_limiter = rate_limiter
         self._sleep = sleep_fn
+        self._now = now_fn
+        self._last_scroll_at: float | None = None
 
     def sample_dwell(self, scale: float = 1.0) -> float:
         """Sample a clamped log-normal dwell delay in seconds."""
@@ -291,7 +294,20 @@ class Humanizer:
                 await self._sleep(self.rng.uniform(0.04, 0.11))
 
     async def human_scroll(self, page: Any, *, dwell_scale: float = 1.0) -> list[int]:
-        """Perform a humanized scroll gesture (optional back-scroll + forward) and dwell."""
+        """Enforce min scroll gap, perform a humanized scroll gesture, and dwell."""
+        min_gap = float(self.pacing.scroll_delay.min_s)
+        if self._last_scroll_at is not None:
+            elapsed = max(0.0, self._now() - self._last_scroll_at)
+            waited_gap = 0.0
+            if elapsed < min_gap:
+                deficit = min_gap - elapsed
+                await self._sleep(deficit)
+                waited_gap = deficit
+            actual_gap = max(elapsed + waited_gap, max(0.0, self._now() - self._last_scroll_at))
+            logger.info("Scroll gap: %.2fs (min_s=%.2fs)", actual_gap, min_gap)
+
+        self._last_scroll_at = self._now()
+
         if self.rate_limiter is not None:
             await self.rate_limiter.acquire(1)
 

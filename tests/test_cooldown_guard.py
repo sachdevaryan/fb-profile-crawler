@@ -17,7 +17,8 @@ def test_repo_config_has_safe_cooldown_defaults() -> None:
     assert cfg.pacing.cooldown.min_s == 180.0
     assert cfg.pacing.cooldown.median_s == 240.0
     assert cfg.pacing.cooldown.max_s == 360.0
-    assert cfg.pacing.scroll_delay.min_s == 0.8
+    assert cfg.pacing.scroll_delay.min_s == 3.0
+    assert cfg.limits.end_confirm_scrolls == 6
 
 
 def test_below_floor_config_exits_nonzero_unless_allow_fast(tmp_path: Path, capsys) -> None:

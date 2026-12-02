@@ -1,0 +1,331 @@
+"""Validate crawled profile JSONL + summary.json integrity, fill rates, and owner consistency."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.table import Table
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_REPORT_PATH = REPO_ROOT / "docs" / "OUTPUT_VALIDATION.md"
+
+FILL_FIELDS: tuple[str, ...] = (
+    "text",
+    "timestamp",
+    "reaction_count",
+    "comment_count",
+    "share_count",
+    "media_urls",
+    "duration",
+    "play_count_raw",
+    "owner",
+)
+
+
+@dataclass(frozen=True)
+class SectionStats:
+    """Integrity and field fill-rate statistics for one JSONL section."""
+
+    section: str
+    records: int
+    expected_count: int
+    count_matches: bool
+    duplicate_ids: tuple[str, ...]
+    foreign_owner_ids: tuple[str, ...]
+    fill_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ProfileValidation:
+    """Validation outcome for a single profile output directory."""
+
+    profile_name: str
+    target_ids: tuple[str, ...]
+    posts: SectionStats
+    reels: SectionStats
+    errors: tuple[str, ...]
+
+    @property
+    def passed(self) -> bool:
+        return (
+            not self.errors
+            and self.posts.count_matches
+            and self.reels.count_matches
+            and not self.posts.duplicate_ids
+            and not self.reels.duplicate_ids
+            and not self.posts.foreign_owner_ids
+            and not self.reels.foreign_owner_ids
+        )
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        rows.append(json.loads(line))
+    return rows
+
+
+def _has_media_url(rec: dict[str, Any], section: str) -> bool:
+    if section == "posts":
+        if rec.get("image_urls") or rec.get("video_urls"):
+            return True
+        for asset in rec.get("media") or []:
+            if isinstance(asset, dict) and asset.get("url"):
+                return True
+        return False
+    return bool(rec.get("progressive_url") or rec.get("progressive_urls") or rec.get("thumbnail_url"))
+
+
+def _has_duration(rec: dict[str, Any], section: str) -> bool:
+    if section == "reels":
+        return rec.get("duration_ms") is not None or rec.get("duration_seconds") is not None
+    for asset in rec.get("media") or []:
+        if isinstance(asset, dict) and asset.get("duration_ms") is not None:
+            return True
+    return False
+
+
+def _record_has_field(rec: dict[str, Any], field: str, section: str) -> bool:
+    if field == "text":
+        return bool(rec.get("text") or rec.get("title"))
+    if field == "timestamp":
+        return rec.get("created_at") is not None
+    if field in ("reaction_count", "comment_count", "share_count"):
+        return rec.get(field) is not None
+    if field == "media_urls":
+        return _has_media_url(rec, section)
+    if field == "duration":
+        return _has_duration(rec, section)
+    if field == "play_count_raw":
+        return bool(rec.get("play_count_raw"))
+    if field == "owner":
+        return bool(rec.get("owner_id"))
+    return False
+
+
+def _validate_section(
+    *,
+    section: str,
+    jsonl_path: Path,
+    expected_count: int,
+    allowed_owner_ids: set[str],
+) -> SectionStats:
+    rows = _read_jsonl(jsonl_path)
+    id_counts: Counter[str] = Counter()
+    foreign_owners: list[str] = []
+    fill_counts = {field: 0 for field in FILL_FIELDS}
+
+    for rec in rows:
+        rec_id = str(rec.get("id") or "")
+        if rec_id:
+            id_counts[rec_id] += 1
+
+        raw_owner = rec.get("owner_id")
+        if raw_owner is not None and str(raw_owner).strip():
+            owner_str = str(raw_owner).strip()
+            if allowed_owner_ids and owner_str not in allowed_owner_ids:
+                foreign_owners.append(owner_str)
+
+        for field in FILL_FIELDS:
+            if _record_has_field(rec, field, section):
+                fill_counts[field] += 1
+
+    duplicates = tuple(sorted(item_id for item_id, cnt in id_counts.items() if cnt > 1))
+    return SectionStats(
+        section=section,
+        records=len(rows),
+        expected_count=expected_count,
+        count_matches=len(rows) == expected_count,
+        duplicate_ids=duplicates,
+        foreign_owner_ids=tuple(sorted(set(foreign_owners))),
+        fill_counts=fill_counts,
+    )
+
+
+def validate_profile_dir(profile_dir: Path) -> ProfileValidation:
+    """Validate summary.json, posts.jsonl, and reels.jsonl inside a profile directory."""
+    summary_path = profile_dir / "summary.json"
+    if not summary_path.exists():
+        empty_posts = SectionStats("posts", 0, 0, False, (), (), {f: 0 for f in FILL_FIELDS})
+        empty_reels = SectionStats("reels", 0, 0, False, (), (), {f: 0 for f in FILL_FIELDS})
+        return ProfileValidation(
+            profile_name=profile_dir.name,
+            target_ids=(),
+            posts=empty_posts,
+            reels=empty_reels,
+            errors=(f"Missing summary.json in {profile_dir}",),
+        )
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    counts = summary.get("counts") or {}
+    allowed_ids: set[str] = set()
+    for candidate in (summary.get("profile_id"), summary.get("profile_key")):
+        if candidate and str(candidate).strip():
+            allowed_ids.add(str(candidate).strip())
+
+    profile_json_path = profile_dir / "profile.json"
+    if profile_json_path.exists():
+        profile_obj = json.loads(profile_json_path.read_text(encoding="utf-8"))
+        if profile_obj.get("id"):
+            allowed_ids.add(str(profile_obj["id"]).strip())
+
+    posts_stats = _validate_section(
+        section="posts",
+        jsonl_path=profile_dir / "posts.jsonl",
+        expected_count=int(counts.get("posts", 0)),
+        allowed_owner_ids=allowed_ids,
+    )
+    reels_stats = _validate_section(
+        section="reels",
+        jsonl_path=profile_dir / "reels.jsonl",
+        expected_count=int(counts.get("reels", 0)),
+        allowed_owner_ids=allowed_ids,
+    )
+
+    return ProfileValidation(
+        profile_name=profile_dir.name,
+        target_ids=tuple(sorted(allowed_ids)),
+        posts=posts_stats,
+        reels=reels_stats,
+        errors=(),
+    )
+
+
+def discover_profile_dirs(target: Path) -> list[Path]:
+    """Return target itself if it is a profile directory, else all data subdirectories under target."""
+    if (target / "summary.json").exists() or (target / "posts.jsonl").exists() or (target / "reels.jsonl").exists():
+        return [target]
+    if not target.is_dir():
+        return []
+    found: list[Path] = []
+    for child in sorted(target.iterdir()):
+        if not child.is_dir():
+            continue
+        if (child / "summary.json").exists() or (child / "posts.jsonl").exists() or (child / "reels.jsonl").exists():
+            found.append(child)
+    return found
+
+
+def _format_pct(numerator: int, denominator: int) -> str:
+    if denominator <= 0:
+        return "0/0 (-)"
+    pct = (numerator / denominator) * 100.0
+    return f"{numerator}/{denominator} ({pct:.0f}%)"
+
+
+def _write_markdown_report(results: list[ProfileValidation], report_path: Path) -> None:
+    now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines = [
+        "# Output Validation Report",
+        "",
+        f"Generated: {now_str}",
+        "",
+        "## Integrity Checks",
+        "",
+        "| Profile | Posts (actual/summary) | Posts Dupes | Reels (actual/summary) | Reels Dupes | Foreign Owners | Status |",
+        "| --- | --- | ---: | --- | ---: | ---: | --- |",
+    ]
+    for item in results:
+        foreign_cnt = len(item.posts.foreign_owner_ids) + len(item.reels.foreign_owner_ids)
+        status = "PASS" if item.passed else "FAIL"
+        lines.append(
+            f"| {item.profile_name} | {item.posts.records}/{item.posts.expected_count} | "
+            f"{len(item.posts.duplicate_ids)} | {item.reels.records}/{item.reels.expected_count} | "
+            f"{len(item.reels.duplicate_ids)} | {foreign_cnt} | {status} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Field Fill Rates",
+            "",
+            "| Profile | Section | Records | text | timestamp | reaction | comment | share | media_urls | duration | play_count_raw | owner |",
+            "| --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for item in results:
+        for sec in (item.posts, item.reels):
+            cells = [_format_pct(sec.fill_counts[f], sec.records) for f in FILL_FIELDS]
+            lines.append(f"| {item.profile_name} | {sec.section} | {sec.records} | " + " | ".join(cells) + " |")
+
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate crawled profile JSONL and summary.json files.")
+    parser.add_argument("target", nargs="?", type=Path, default=Path("output"), help="Profile dir or output root")
+    parser.add_argument("--report", type=Path, default=DEFAULT_REPORT_PATH, help="Markdown report path")
+    parser.add_argument("--no-report", action="store_true", help="Do not write Markdown report")
+    args = parser.parse_args(argv)
+
+    profile_dirs = discover_profile_dirs(args.target)
+    if not profile_dirs:
+        print(f"No profile data directories found under {args.target}")
+        return 1
+
+    results = [validate_profile_dir(pdir) for pdir in profile_dirs]
+    console = Console()
+
+    integrity_table = Table(title="Output Validation Summary")
+    integrity_table.add_column("Profile", style="cyan")
+    integrity_table.add_column("Posts (act/sum)", justify="right")
+    integrity_table.add_column("Post Dupes", justify="right")
+    integrity_table.add_column("Reels (act/sum)", justify="right")
+    integrity_table.add_column("Reel Dupes", justify="right")
+    integrity_table.add_column("Foreign Owners", justify="right")
+    integrity_table.add_column("Status", justify="center")
+
+    for res in results:
+        foreign_cnt = len(res.posts.foreign_owner_ids) + len(res.reels.foreign_owner_ids)
+        badge = "[green]PASS[/green]" if res.passed else "[red bold]FAIL[/red bold]"
+        integrity_table.add_row(
+            res.profile_name,
+            f"{res.posts.records}/{res.posts.expected_count}",
+            str(len(res.posts.duplicate_ids)),
+            f"{res.reels.records}/{res.reels.expected_count}",
+            str(len(res.reels.duplicate_ids)),
+            str(foreign_cnt),
+            badge,
+        )
+    console.print(integrity_table)
+
+    fill_table = Table(title="Field Fill Rates")
+    fill_table.add_column("Profile", style="cyan")
+    fill_table.add_column("Section")
+    fill_table.add_column("Records", justify="right")
+    for field in FILL_FIELDS:
+        fill_table.add_column(field, justify="right")
+    for res in results:
+        for sec in (res.posts, res.reels):
+            fill_table.add_row(
+                res.profile_name,
+                sec.section,
+                str(sec.records),
+                *(_format_pct(sec.fill_counts[f], sec.records) for f in FILL_FIELDS),
+            )
+    console.print(fill_table)
+
+    if not args.no_report:
+        _write_markdown_report(results, args.report)
+        console.print(f"Wrote {args.report}")
+
+    return 0 if all(res.passed for res in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

@@ -169,7 +169,7 @@ async def crawl_profile(
     max_items: int | None = None,
     resume: bool = True,
     skip_media: bool = False,
-    end_confirm_scrolls: int = 2,
+    end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
 ) -> dict[str, Any]:
@@ -287,7 +287,7 @@ async def run_crawl(
     session: Any | None = None,
     checkpoint: CheckpointStore | None = None,
     humanizer: Humanizer | None = None,
-    end_confirm_scrolls: int = 2,
+    end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
 ) -> tuple[int, list[dict[str, Any]]]:
@@ -348,7 +348,7 @@ async def _run_urls_in_session(
     max_items: int | None,
     resume: bool,
     skip_media: bool,
-    end_confirm_scrolls: int,
+    end_confirm_scrolls: int | None,
     wait_timeout: float,
     sleep_fn: Any,
 ) -> tuple[int, list[dict[str, Any]]]:

@@ -179,35 +179,65 @@ def parse_compact_count(raw_value: Any) -> int | None:
 
 def _iter_dicts_with_key(root: Any) -> Iterator[tuple[str | None, dict[str, Any]]]:
     """Yield (enclosing_key, dict_node) iteratively across nested dicts and lists."""
-    stack: list[tuple[str | None, Any]] = [(None, root)]
+    for key_name, _, current in _iter_dicts_with_path(root):
+        yield key_name, current
+
+
+def _iter_dicts_with_path(root: Any) -> Iterator[tuple[str | None, tuple[str, ...], dict[str, Any]]]:
+    """Yield (enclosing_key, path_parts, dict_node) iteratively across nested dicts and lists."""
+    stack: list[tuple[str | None, tuple[str, ...], Any]] = [(None, (), root)]
     while stack:
-        key_name, current = stack.pop()
+        key_name, path_parts, current = stack.pop()
         if isinstance(current, dict):
-            yield key_name, current
+            yield key_name, path_parts, current
             for k, value in reversed(list(current.items())):
                 if isinstance(value, (dict, list)):
-                    stack.append((k, value))
+                    stack.append((k, (*path_parts, str(k)), value))
         elif isinstance(current, list):
-            for item in reversed(current):
+            for idx, item in reversed(list(enumerate(current))):
                 if isinstance(item, (dict, list)):
-                    stack.append((key_name, item))
+                    stack.append((key_name, (*path_parts, str(idx)), item))
 
 
-def extract_page_info(
+def _infer_connection_key(path_parts: Sequence[str], prefer_keys: Sequence[str]) -> str | None:
+    """Choose the canonical connection key from a JSON path."""
+    for key in prefer_keys:
+        if key in path_parts:
+            return key
+    known = (
+        "timeline_list_feed_units",
+        "aggregated_fb_shorts",
+        "video_feed_unit_feed",
+        "pageItems",
+        "profile_tile_sections",
+    )
+    for key in known:
+        if key in path_parts:
+            return key
+    for token in reversed(path_parts):
+        if token not in ("data", "node", "edges", "page_info") and not token.isdigit():
+            return token
+    return None
+
+
+def extract_all_page_infos(
     objs: Sequence[dict[str, Any]],
     *,
     prefer_keys: tuple[str, ...] = (),
-) -> PageInfo:
-    """Extract the most relevant PageInfo across primary and deferred GraphQL objects."""
-    candidates: list[tuple[int, dict[str, Any]]] = []
+    friendly_name: str | None = None,
+) -> list[PageInfo]:
+    """Extract all tagged PageInfo candidates ordered from highest to lowest relevance."""
+    candidates: list[tuple[int, PageInfo]] = []
 
     for obj in objs:
-        path = obj.get("path")
-        path_tokens = {str(part) for part in path} if isinstance(path, list) else set()
+        raw_path = obj.get("path")
+        obj_path_parts = tuple(str(part) for part in raw_path) if isinstance(raw_path, list) else ()
+        path_tokens = set(obj_path_parts)
         label = str(obj.get("label") or "")
 
         data = obj.get("data")
         if isinstance(data, dict) and isinstance(data.get("page_info"), dict):
+            pi = data["page_info"]
             score = 30
             if prefer_keys and any(k in path_tokens or k in label for k in prefer_keys):
                 score += 50
@@ -217,9 +247,21 @@ def extract_page_info(
                 score -= 25
             if "stars_send_payments" in path_tokens:
                 score -= 35
-            candidates.append((score, data["page_info"]))
+            full_path = (*obj_path_parts, "page_info") if obj_path_parts else ("data", "page_info")
+            candidates.append(
+                (
+                    score,
+                    PageInfo(
+                        end_cursor=_as_str(pi.get("end_cursor")),
+                        has_next_page=bool(pi.get("has_next_page", False)),
+                        friendly_name=friendly_name,
+                        json_path=".".join(full_path),
+                        connection_key=_infer_connection_key(obj_path_parts, prefer_keys),
+                    ),
+                )
+            )
 
-        for parent_key, parent in _iter_dicts_with_key(obj):
+        for parent_key, sub_path, parent in _iter_dicts_with_path(obj):
             pi = parent.get("page_info")
             if not isinstance(pi, dict):
                 continue
@@ -244,17 +286,46 @@ def extract_page_info(
                 score -= 20
             if pi.get("end_cursor"):
                 score += 5
-            candidates.append((score, pi))
+
+            combined_parts = (*obj_path_parts, *sub_path) if obj_path_parts else sub_path
+            full_parts = (*combined_parts, "page_info")
+            conn_key = parent_key or _infer_connection_key(combined_parts, prefer_keys)
+            candidates.append(
+                (
+                    score,
+                    PageInfo(
+                        end_cursor=_as_str(pi.get("end_cursor")),
+                        has_next_page=bool(pi.get("has_next_page", False)),
+                        friendly_name=friendly_name,
+                        json_path=".".join(full_parts),
+                        connection_key=conn_key,
+                    ),
+                )
+            )
 
     if not candidates:
-        return PageInfo()
+        return []
 
     candidates.sort(key=lambda item: item[0], reverse=True)
-    best = candidates[0][1]
-    return PageInfo(
-        end_cursor=_as_str(best.get("end_cursor")),
-        has_next_page=bool(best.get("has_next_page", False)),
-    )
+    deduped: list[PageInfo] = []
+    seen_sigs: set[tuple[str | None, str | None, str | None, bool]] = set()
+    for _, model in candidates:
+        sig = (model.connection_key, model.json_path, model.end_cursor, model.has_next_page)
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            deduped.append(model)
+    return deduped
+
+
+def extract_page_info(
+    objs: Sequence[dict[str, Any]],
+    *,
+    prefer_keys: tuple[str, ...] = (),
+    friendly_name: str | None = None,
+) -> PageInfo:
+    """Extract the most relevant tagged PageInfo across primary and deferred GraphQL objects."""
+    all_infos = extract_all_page_infos(objs, prefer_keys=prefer_keys, friendly_name=friendly_name)
+    return all_infos[0] if all_infos else PageInfo()
 
 
 def _as_str(value: Any) -> str | None:

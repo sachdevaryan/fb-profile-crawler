@@ -15,10 +15,13 @@ class OwnerRef(BaseModel):
 
 
 class PageInfo(BaseModel):
-    """GraphQL Relay pagination cursor state."""
+    """GraphQL Relay pagination cursor state with optional source provenance tags."""
 
     end_cursor: str | None = None
     has_next_page: bool = False
+    friendly_name: str | None = None
+    json_path: str | None = None
+    connection_key: str | None = None
 
 
 class MediaAsset(BaseModel):

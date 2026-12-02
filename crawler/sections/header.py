@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,17 @@ class HeaderResult:
     profile_json_path: Path
     screenshot_path: Path | None
     initial_batches: list[CollectedBatch]
+
+
+def _sanitize_log_value(value: str | None) -> str:
+    """Strip control/bidi characters so header log lines remain single-line and readable."""
+    if not value:
+        return "None"
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in ("Cc", "Cf") else ch
+        for ch in str(value)
+    )
+    return " ".join(cleaned.split()) or "None"
 
 
 def _profile_key(target: ProfileTarget, profile: Profile | None) -> str:
@@ -149,8 +161,8 @@ async def crawl_header(
     logger.info(
         "[%s:header] name=%s source=%s availability=%s",
         key,
-        profile.name,
-        source_label,
+        _sanitize_log_value(profile.name),
+        source_label.strip(),
         availability.value,
     )
     return HeaderResult(

@@ -20,17 +20,40 @@ GATES: tuple[tuple[str, list[str]], ...] = (
 )
 
 
+def _has_output_data() -> bool:
+    output_dir = REPO_ROOT / "output"
+    if not output_dir.is_dir():
+        return False
+    for child in output_dir.iterdir():
+        if not child.is_dir():
+            continue
+        if (child / "summary.json").exists() or (child / "posts.jsonl").exists() or (child / "reels.jsonl").exists():
+            return True
+    return False
+
+
 def main() -> int:
     console = Console()
-    results: list[tuple[str, bool, float, int]] = []
+    results: list[tuple[str, str, float, int]] = []
 
     for name, cmd in GATES:
         console.print(f"\n[bold cyan]>>> Running {name}...[/bold cyan]")
         t0 = time.monotonic()
         proc = subprocess.run(cmd, cwd=REPO_ROOT)
         elapsed = time.monotonic() - t0
-        passed = proc.returncode == 0
-        results.append((name, passed, elapsed, proc.returncode))
+        status = "PASS" if proc.returncode == 0 else "FAIL"
+        results.append((name, status, elapsed, proc.returncode))
+
+    if _has_output_data():
+        console.print("\n[bold cyan]>>> Running validate_output...[/bold cyan]")
+        t0 = time.monotonic()
+        proc = subprocess.run([sys.executable, "scripts/validate_output.py", "output"], cwd=REPO_ROOT)
+        elapsed = time.monotonic() - t0
+        status = "PASS" if proc.returncode == 0 else "FAIL"
+        results.append(("validate_output", status, elapsed, proc.returncode))
+    else:
+        console.print("\n[yellow]>>> Skipping validate_output (no profile data in output/).[/yellow]")
+        results.append(("validate_output", "SKIP", 0.0, 0))
 
     console.print("")
     table = Table(title="Offline Verification Summary")
@@ -40,10 +63,15 @@ def main() -> int:
     table.add_column("Exit Code", justify="right")
 
     all_passed = True
-    for name, passed, elapsed, code in results:
-        if not passed:
+    for name, status, elapsed, code in results:
+        if status == "FAIL":
             all_passed = False
-        badge = "[green]PASS[/green]" if passed else "[red bold]FAIL[/red bold]"
+        if status == "PASS":
+            badge = "[green]PASS[/green]"
+        elif status == "SKIP":
+            badge = "[yellow]SKIP[/yellow]"
+        else:
+            badge = "[red bold]FAIL[/red bold]"
         table.add_row(name, badge, f"{elapsed:.2f}s", str(code))
 
     console.print(table)

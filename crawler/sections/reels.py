@@ -15,6 +15,9 @@ from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, SectionRes
 from crawler.session import CollectedBatch
 
 
+REELS_CONNECTIONS = ("aggregated_fb_shorts",)
+
+
 def reels_section_url(target: ProfileTarget) -> str:
     """Build the canonical Reels tab URL for a resolved ProfileTarget."""
     if target.kind == UrlKind.PROFILE_ID and target.profile_id:
@@ -47,11 +50,12 @@ async def crawl_reels(
     humanizer: Humanizer,
     max_items: int | None = None,
     resume: bool = True,
-    end_confirm_scrolls: int = 2,
+    end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
 ) -> SectionResult:
     """Navigate to the profile Reels tab and crawl reels incrementally via ScrollEngine."""
+    confirm_scrolls = config.limits.end_confirm_scrolls if end_confirm_scrolls is None else end_confirm_scrolls
     section_url = reels_section_url(target)
     writer = JsonlSectionWriter(profile_dir / "reels.jsonl", profile_dir / "reels.json")
 
@@ -71,7 +75,8 @@ async def crawl_reels(
                 stall_config=config.stall,
                 max_items=max_items,
                 max_scrolls=config.limits.max_scrolls_per_section,
-                end_confirm_scrolls=end_confirm_scrolls,
+                end_confirm_scrolls=confirm_scrolls,
+                accepted_connections=REELS_CONNECTIONS,
                 on_new_item=writer.append,
                 resume=True,
                 wait_timeout=wait_timeout,
@@ -101,7 +106,8 @@ async def crawl_reels(
             stall_config=config.stall,
             max_items=max_items,
             max_scrolls=config.limits.max_scrolls_per_section,
-            end_confirm_scrolls=end_confirm_scrolls,
+            end_confirm_scrolls=confirm_scrolls,
+            accepted_connections=REELS_CONNECTIONS,
             on_new_item=writer.append,
             resume=resume,
             wait_timeout=wait_timeout,

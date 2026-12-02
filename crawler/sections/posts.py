@@ -15,6 +15,9 @@ from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, SectionRes
 from crawler.session import CollectedBatch
 
 
+POSTS_CONNECTIONS = ("timeline_list_feed_units",)
+
+
 def posts_section_url(target: ProfileTarget) -> str:
     """Build the canonical timeline posts URL for a resolved ProfileTarget."""
     if target.kind == UrlKind.PROFILE_ID and target.profile_id:
@@ -48,11 +51,12 @@ async def crawl_posts(
     max_items: int | None = None,
     resume: bool = True,
     initial_batches: list[CollectedBatch] | None = None,
-    end_confirm_scrolls: int = 2,
+    end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
 ) -> SectionResult:
     """Navigate to the profile timeline and crawl posts incrementally via ScrollEngine."""
+    confirm_scrolls = config.limits.end_confirm_scrolls if end_confirm_scrolls is None else end_confirm_scrolls
     section_url = posts_section_url(target)
     writer = JsonlSectionWriter(profile_dir / "posts.jsonl", profile_dir / "posts.json")
 
@@ -72,7 +76,8 @@ async def crawl_posts(
                 stall_config=config.stall,
                 max_items=max_items,
                 max_scrolls=config.limits.max_scrolls_per_section,
-                end_confirm_scrolls=end_confirm_scrolls,
+                end_confirm_scrolls=confirm_scrolls,
+                accepted_connections=POSTS_CONNECTIONS,
                 on_new_item=writer.append,
                 resume=True,
                 wait_timeout=wait_timeout,
@@ -107,7 +112,8 @@ async def crawl_posts(
             stall_config=config.stall,
             max_items=max_items,
             max_scrolls=config.limits.max_scrolls_per_section,
-            end_confirm_scrolls=end_confirm_scrolls,
+            end_confirm_scrolls=confirm_scrolls,
+            accepted_connections=POSTS_CONNECTIONS,
             on_new_item=writer.append,
             resume=resume,
             wait_timeout=wait_timeout,

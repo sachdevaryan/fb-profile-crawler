@@ -14,8 +14,8 @@ pacing:
     max_s: 360.0
     sigma: 0.20
   scroll_delay:
-    min_s: 0.8
-    median_s: 2.2
+    min_s: 3.0
+    median_s: 4.5
     max_s: 12.0
     sigma: 0.45
   scroll_min_px: 420
@@ -31,6 +31,7 @@ limits:
   per_profile_cooldown_seconds: 180.0
   daily_action_budget: 2500
   max_scrolls_per_section: 400
+  end_confirm_scrolls: 6
   media_concurrency: 3
 
 paths:
