@@ -7,7 +7,6 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%23F6F3EE' stroke='%23DDD7CC' stroke-width='2'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='Georgia,serif' font-size='15' font-weight='700' fill='%23B5532F'%3EFB%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
-      /* Palette — warm paper light default */
       --bg: #F6F3EE;
       --surface: #FCFBF8;
       --surface-tint: #EFECE6;
@@ -19,17 +18,15 @@
       --warn: #9A6B2F;
       --error: #A33B2E;
 
-      /* Typography — 1 title size + 3 text sizes */
       --font-serif: 'Newsreader', 'Source Serif 4', Georgia, 'Times New Roman', 'Leelawadee UI', 'Noto Sans Thai', 'Segoe UI Emoji', serif;
       --font-sans: system-ui, -apple-system, 'Segoe UI', 'Leelawadee UI', 'Noto Sans Thai', 'Segoe UI Emoji', 'Apple Color Emoji', sans-serif;
       --font-mono: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, 'Leelawadee UI', monospace;
 
-      --text-title: 1.5rem;   /* 24px */
-      --text-body: 0.9375rem; /* 15px */
-      --text-sm: 0.8125rem;   /* 13px */
-      --text-xs: 0.75rem;     /* 12px */
+      --text-title: 1.5rem;
+      --text-body: 0.9375rem;
+      --text-sm: 0.8125rem;
+      --text-xs: 0.75rem;
 
-      /* Spacing — 4/8px grid */
       --sp-1: 4px;
       --sp-2: 8px;
       --sp-3: 12px;
@@ -101,26 +98,26 @@
       z-index: 20;
     }
     .topbar-inner {
-      max-width: 1260px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: 0 var(--sp-6);
       display: flex;
       align-items: baseline;
       justify-content: space-between;
       gap: var(--sp-6);
-      min-height: 56px;
+      min-height: 54px;
       flex-wrap: wrap;
     }
     .brand {
       display: flex;
       align-items: baseline;
-      gap: var(--sp-3);
+      gap: var(--sp-2);
       padding: var(--sp-3) 0;
     }
     .brand-mark {
       font-family: var(--font-serif);
       font-weight: 700;
-      font-size: var(--text-body);
+      font-size: var(--text-sm);
       color: var(--accent);
       border: 1px solid var(--rule);
       border-radius: var(--radius);
@@ -131,7 +128,6 @@
       font-family: var(--font-serif);
       font-size: var(--text-body);
       font-weight: 600;
-      letter-spacing: -0.01em;
     }
     .nav-tabs {
       display: flex;
@@ -161,7 +157,6 @@
       gap: var(--sp-4);
       font-size: var(--text-sm);
       color: var(--muted);
-      padding: var(--sp-2) 0;
     }
     .status-marker {
       display: inline-flex;
@@ -175,18 +170,9 @@
       font-size: 10px;
       color: var(--muted);
     }
-    .status-marker[data-state="running"]::before {
-      content: "●";
-      color: var(--accent);
-    }
-    .status-marker[data-state="error"]::before {
-      content: "●";
-      color: var(--error);
-    }
-    .status-marker[data-state="completed"]::before {
-      content: "●";
-      color: var(--ink);
-    }
+    .status-marker[data-state="running"]::before { content: "●"; color: var(--accent); }
+    .status-marker[data-state="error"]::before { content: "●"; color: var(--error); }
+    .status-marker[data-state="completed"]::before { content: "●"; color: var(--ink); }
 
     /* Buttons */
     .btn {
@@ -199,24 +185,16 @@
       background: var(--surface);
       color: var(--ink);
       cursor: pointer;
-      transition: background-color var(--transition), border-color var(--transition), color var(--transition);
+      transition: background-color var(--transition), border-color var(--transition);
     }
-    .btn:hover:not(:disabled) {
-      background: var(--surface-tint);
-    }
-    .btn:disabled {
-      opacity: 0.45;
-      cursor: not-allowed;
-    }
+    .btn:hover:not(:disabled) { background: var(--surface-tint); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary {
       background: var(--accent);
       border-color: var(--accent);
       color: var(--accent-ink);
     }
-    .btn-primary:hover:not(:disabled) {
-      background: var(--accent);
-      opacity: 0.9;
-    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent); opacity: 0.9; }
     .btn-text {
       background: none;
       border: none;
@@ -231,18 +209,12 @@
       text-underline-offset: 3px;
       transition: color var(--transition), background-color var(--transition), text-decoration-color var(--transition);
     }
-    .btn-text:hover {
-      color: var(--ink);
-      background: var(--surface-tint);
-    }
-    .btn-text.active {
-      color: var(--ink);
-      text-decoration-color: var(--accent);
-    }
+    .btn-text:hover { color: var(--ink); background: var(--surface-tint); }
+    .btn-text.active { color: var(--ink); text-decoration-color: var(--accent); }
 
     /* Main container */
     .page {
-      max-width: 1260px;
+      max-width: 1080px;
       margin: 0 auto;
       padding: var(--sp-6);
     }
@@ -258,13 +230,10 @@
     .page-title {
       font-size: var(--text-title);
       line-height: 1.25;
-      margin-bottom: var(--sp-1);
     }
 
-    /* Launcher single-column + live log */
-    .launcher-stack {
-      max-width: 960px;
-      margin: 0 auto;
+    /* Launcher */
+    .stack {
       display: flex;
       flex-direction: column;
       gap: var(--sp-6);
@@ -275,9 +244,7 @@
       background: var(--surface);
       padding: var(--sp-6);
     }
-    .field {
-      margin-bottom: var(--sp-4);
-    }
+    .field { margin-bottom: var(--sp-4); }
     .field:last-child { margin-bottom: 0; }
     .field-header {
       display: flex;
@@ -294,7 +261,7 @@
     }
     .field-header .field-label { margin-bottom: 0; }
 
-    textarea, input[type="text"], input[type="number"] {
+    textarea, input[type="text"], input[type="number"], select {
       width: 100%;
       font-family: var(--font-sans);
       font-size: var(--text-body);
@@ -303,18 +270,20 @@
       border: 1px solid var(--rule);
       border-radius: var(--radius);
       padding: var(--sp-2) var(--sp-3);
-      transition: border-color var(--transition);
     }
     textarea {
-      min-height: 112px;
+      min-height: 108px;
       resize: vertical;
       font-family: var(--font-mono);
       font-size: var(--text-xs);
       line-height: 1.5;
     }
-    textarea:focus, input:focus {
-      outline: 2px solid var(--accent);
-      outline-offset: 1px;
+    select {
+      width: auto;
+      font-size: var(--text-sm);
+      padding: 6px var(--sp-3);
+      background: var(--surface);
+      cursor: pointer;
     }
 
     .check-row, .radio-row {
@@ -337,7 +306,6 @@
       margin: 0;
       cursor: pointer;
     }
-
     .form-inline {
       display: grid;
       grid-template-columns: 180px 1fr;
@@ -345,13 +313,12 @@
       align-items: start;
       margin-bottom: var(--sp-4);
     }
-
     .action-row {
       display: flex;
       align-items: center;
       gap: var(--sp-3);
       flex-wrap: wrap;
-      padding-top: var(--sp-2);
+      padding-top: var(--sp-3);
       border-top: 1px solid var(--rule);
     }
     .estimate-note {
@@ -370,7 +337,7 @@
       color: var(--error);
     }
 
-    /* Live log panel */
+    /* Live Logs */
     .log-panel {
       border: 1px solid var(--rule);
       border-radius: var(--radius);
@@ -394,10 +361,7 @@
       color: var(--muted);
       font-size: var(--text-xs);
     }
-    .log-telemetry strong {
-      color: var(--ink);
-      font-weight: 600;
-    }
+    .log-telemetry strong { color: var(--ink); font-weight: 600; }
     .log-controls {
       display: flex;
       justify-content: space-between;
@@ -406,21 +370,13 @@
       gap: var(--sp-3);
       padding: var(--sp-3) 0;
     }
-    .log-filters {
-      display: flex;
-      align-items: center;
-      gap: var(--sp-2);
-    }
-    .log-search {
-      width: 200px !important;
-      padding: 4px 10px !important;
-      font-size: var(--text-sm) !important;
-    }
+    .log-filters { display: flex; align-items: center; gap: var(--sp-2); }
+    .log-search { width: 200px !important; padding: 4px 10px !important; font-size: var(--text-sm) !important; }
     .log-viewport {
       background: var(--surface-tint);
       border: 1px solid var(--rule);
       border-radius: var(--radius);
-      height: 360px;
+      height: 340px;
       overflow-y: auto;
       padding: var(--sp-3);
       font-family: var(--font-mono);
@@ -443,64 +399,45 @@
     .log-msg { word-break: break-word; color: var(--ink); }
     .log-ctx { color: var(--muted); margin-right: 6px; }
 
-    /* Dashboard split: sidebar + 960px reading column */
-    .summary-strip {
-      padding-bottom: var(--sp-4);
-      margin-bottom: var(--sp-6);
-      border-bottom: 1px solid var(--rule);
+    /* Dashboard: Scope Header -> Main Info -> Stats -> Content */
+    .scope-bar {
       display: flex;
       justify-content: space-between;
-      align-items: baseline;
+      align-items: center;
       flex-wrap: wrap;
       gap: var(--sp-3);
-    }
-    .summary-sentence {
-      font-size: var(--text-body);
-      color: var(--ink);
-    }
-    .dash-layout {
-      display: grid;
-      grid-template-columns: 260px minmax(0, 960px);
-      gap: var(--sp-8);
-      align-items: start;
-    }
-    .sidebar-head {
-      font-size: var(--text-xs);
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--muted);
-      padding-bottom: var(--sp-2);
+      padding-bottom: var(--sp-4);
       border-bottom: 1px solid var(--rule);
-      margin-bottom: var(--sp-1);
-      display: flex;
-      justify-content: space-between;
+      margin-bottom: var(--sp-6);
     }
-    .profile-list {
+    .scope-controls {
       display: flex;
-      flex-direction: column;
-    }
-    .profile-row {
-      display: flex;
+      align-items: center;
       gap: var(--sp-3);
-      align-items: flex-start;
-      padding: var(--sp-3) var(--sp-2);
-      border-bottom: 1px solid var(--rule);
-      border-left: 2px solid transparent;
-      background: transparent;
-      border-top: none;
-      border-right: none;
-      width: 100%;
-      text-align: left;
-      cursor: pointer;
-      font-family: var(--font-sans);
-      transition: background-color var(--transition), border-color var(--transition);
+      flex-wrap: wrap;
     }
-    .profile-row:hover {
-      background: var(--surface-tint);
-    }
-    .profile-row.selected {
+
+    /* Main Info Card */
+    .main-info {
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
       background: var(--surface);
-      border-left-color: var(--accent);
+      overflow: hidden;
+      margin-bottom: var(--sp-4);
+    }
+    .cover-banner {
+      width: 100%;
+      max-height: 160px;
+      object-fit: cover;
+      border-bottom: 1px solid var(--rule);
+      display: block;
+    }
+    .main-info-body {
+      padding: var(--sp-4) var(--sp-6);
+      display: flex;
+      gap: var(--sp-4);
+      align-items: flex-start;
+      flex-wrap: wrap;
     }
     .avatar-sm, .avatar-lg {
       border-radius: var(--radius);
@@ -508,7 +445,7 @@
       flex-shrink: 0;
       border: 1px solid var(--rule);
     }
-    .avatar-sm { width: 36px; height: 36px; }
+    .avatar-sm { width: 34px; height: 34px; }
     .avatar-lg { width: 56px; height: 56px; }
     .initials-box {
       display: inline-flex;
@@ -522,137 +459,153 @@
       border-radius: var(--radius);
       flex-shrink: 0;
     }
-    .initials-sm { width: 36px; height: 36px; font-size: var(--text-sm); }
+    .initials-sm { width: 34px; height: 34px; font-size: var(--text-xs); }
     .initials-lg { width: 56px; height: 56px; font-size: var(--text-title); }
-    .profile-row-name {
-      font-size: var(--text-sm);
-      font-weight: 600;
-      color: var(--ink);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .profile-row-meta {
-      font-size: var(--text-xs);
-      color: var(--muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .profile-row-counts {
-      font-size: var(--text-xs);
-      color: var(--muted);
-      margin-top: 2px;
-      font-variant-numeric: tabular-nums;
-    }
 
-    /* Main reading column */
-    .reading-col {
-      max-width: 960px;
-      min-width: 0;
-    }
-    .cover-banner {
-      width: 100%;
-      max-height: 180px;
-      object-fit: cover;
-      border-radius: var(--radius);
-      border: 1px solid var(--rule);
-      margin-bottom: var(--sp-4);
-      display: block;
-    }
-    .profile-head {
+    .info-meta {
       display: flex;
-      gap: var(--sp-4);
-      align-items: flex-start;
-      padding-bottom: var(--sp-4);
-      border-bottom: 1px solid var(--rule);
-      margin-bottom: var(--sp-4);
-    }
-    .profile-title-row {
-      display: flex;
-      align-items: baseline;
-      gap: var(--sp-3);
       flex-wrap: wrap;
+      gap: var(--sp-2) var(--sp-4);
+      margin-top: var(--sp-1);
+      font-size: var(--text-sm);
+      color: var(--muted);
     }
-    .profile-bio {
+    .info-bio {
       margin: var(--sp-2) 0 0;
       font-size: var(--text-body);
       color: var(--ink);
     }
+    .about-inline {
+      margin-top: var(--sp-3);
+      padding-top: var(--sp-3);
+      border-top: 1px solid var(--rule);
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--sp-2) var(--sp-6);
+      font-size: var(--text-xs);
+      color: var(--muted);
+    }
+    .about-inline strong { color: var(--ink); font-weight: 600; }
 
-    /* Known gaps quiet note */
+    /* Stats Strip (clearly visible right below Main Info) */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: var(--sp-3);
+      margin-bottom: var(--sp-6);
+    }
+    .stat-box {
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      background: var(--surface);
+      padding: var(--sp-3) var(--sp-4);
+    }
+    .stat-label {
+      font-size: var(--text-xs);
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+    .stat-value {
+      font-family: var(--font-serif);
+      font-size: var(--text-title);
+      font-weight: 600;
+      line-height: 1.2;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-value.is-empty {
+      font-family: var(--font-sans);
+      font-size: var(--text-sm);
+      font-weight: 400;
+      color: var(--muted);
+      padding-top: 6px;
+    }
+    .stat-sub {
+      font-size: var(--text-xs);
+      color: var(--muted);
+      margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-rule-bg {
+      height: 2px;
+      background: var(--rule);
+      margin-top: 6px;
+    }
+    .stat-rule-fg {
+      height: 2px;
+      background: var(--accent);
+    }
+    .stat-rule-fg.warn { background: var(--warn); }
+
+    /* Known gaps note */
     .gaps-note {
       border: 1px solid var(--rule);
       border-left: 2px solid var(--warn);
       border-radius: var(--radius);
       background: var(--surface);
       padding: var(--sp-3) var(--sp-4);
-      margin-bottom: var(--sp-4);
-      font-size: var(--text-sm);
-    }
-    .gaps-note-title {
-      font-weight: 600;
-      margin-bottom: var(--sp-1);
-    }
-
-    /* Section fill-rate rules */
-    .fill-list {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: var(--sp-4);
       margin-bottom: var(--sp-6);
-    }
-    .fill-item {
-      padding: var(--sp-2) 0;
-    }
-    .fill-top {
-      display: flex;
-      justify-content: space-between;
-      font-size: var(--text-xs);
-      margin-bottom: 6px;
-    }
-    .fill-rule-bg {
-      height: 2px;
-      background: var(--rule);
-      width: 100%;
-    }
-    .fill-rule-fg {
-      height: 2px;
-      background: var(--accent);
-    }
-    .fill-rule-fg.warn {
-      background: var(--warn);
-    }
-
-    /* About definition list */
-    .about-dl {
-      display: grid;
-      grid-template-columns: 160px 1fr;
-      gap: var(--sp-2) var(--sp-4);
-      margin: 0 0 var(--sp-6);
-      padding: var(--sp-4) 0;
-      border-top: 1px solid var(--rule);
-      border-bottom: 1px solid var(--rule);
       font-size: var(--text-sm);
     }
-    .about-dl dt { color: var(--muted); }
-    .about-dl dd { margin: 0; color: var(--ink); }
+    .gaps-note-title { font-weight: 600; margin-bottom: 2px; }
 
-    /* Section tabs & table controls */
+    /* Tables (Profiles overview & Items) */
+    .table-wrap {
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      background: var(--surface);
+      overflow-x: auto;
+    }
+    .table-scroll {
+      max-height: 580px;
+      overflow-y: auto;
+    }
+    table.data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: var(--text-sm);
+    }
+    table.data-table thead th {
+      position: sticky;
+      top: 0;
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      text-align: left;
+      font-size: var(--text-xs);
+      font-weight: 600;
+      color: var(--muted);
+      padding: var(--sp-2) var(--sp-3);
+      z-index: 2;
+    }
+    table.data-table thead th.num-col,
+    table.data-table tbody td.num-col {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    table.data-table tbody tr {
+      border-bottom: 1px solid var(--rule);
+      transition: background-color var(--transition);
+    }
+    table.data-table tbody tr:last-child { border-bottom: none; }
+    table.data-table tbody tr:hover { background: var(--surface-tint); }
+    table.data-table tbody tr.clickable { cursor: pointer; }
+    table.data-table tbody td {
+      padding: var(--sp-3);
+      vertical-align: middle;
+    }
+
+    /* Section tabs for single profile */
     .section-bar {
       display: flex;
       justify-content: space-between;
-      align-items: baseline;
+      align-items: center;
       flex-wrap: wrap;
       gap: var(--sp-3);
       border-bottom: 1px solid var(--rule);
-      margin-bottom: var(--sp-3);
+      margin-bottom: var(--sp-4);
+      padding-bottom: var(--sp-2);
     }
-    .sec-tabs {
-      display: flex;
-      gap: var(--sp-4);
-      flex-wrap: wrap;
-    }
+    .sec-tabs { display: flex; gap: var(--sp-4); flex-wrap: wrap; }
     .sec-tab {
       background: none;
       border: none;
@@ -670,63 +623,7 @@
       font-weight: 600;
       border-bottom-color: var(--accent);
     }
-    .table-tools {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: var(--sp-3);
-      margin-bottom: var(--sp-3);
-      font-size: var(--text-xs);
-    }
-    .sort-links {
-      display: flex;
-      align-items: center;
-      gap: var(--sp-2);
-      flex-wrap: wrap;
-    }
 
-    /* Compact items table */
-    .items-table-wrap {
-      max-height: 620px;
-      overflow-y: auto;
-      border: 1px solid var(--rule);
-      border-radius: var(--radius);
-      background: var(--surface);
-    }
-    table.items-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: var(--text-sm);
-    }
-    table.items-table thead th {
-      position: sticky;
-      top: 0;
-      background: var(--surface);
-      border-bottom: 1px solid var(--rule);
-      text-align: left;
-      font-size: var(--text-xs);
-      font-weight: 600;
-      color: var(--muted);
-      padding: var(--sp-2) var(--sp-3);
-      z-index: 2;
-    }
-    table.items-table thead th.num-col,
-    table.items-table tbody td.num-col {
-      text-align: right;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-    table.items-table tbody tr {
-      border-bottom: 1px solid var(--rule);
-      transition: background-color var(--transition);
-    }
-    table.items-table tbody tr:last-child { border-bottom: none; }
-    table.items-table tbody tr:hover { background: var(--surface-tint); }
-    table.items-table tbody td {
-      padding: var(--sp-2) var(--sp-3);
-      vertical-align: top;
-    }
     .caption-clamp {
       display: -webkit-box;
       -webkit-line-clamp: 2;
@@ -734,7 +631,7 @@
       overflow: hidden;
     }
 
-    /* Quiet square photo grid */
+    /* Photo grid */
     .photo-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
@@ -758,7 +655,7 @@
       display: block;
     }
 
-    /* Plain lightbox */
+    /* Lightbox */
     .lightbox-backdrop {
       position: fixed;
       inset: 0;
@@ -792,17 +689,7 @@
     }
 
     @media (max-width: 900px) {
-      .dash-layout {
-        grid-template-columns: 1fr;
-        gap: var(--sp-6);
-      }
-      .form-inline {
-        grid-template-columns: 1fr;
-        gap: var(--sp-3);
-      }
-      .about-dl {
-        grid-template-columns: 1fr;
-      }
+      .form-inline { grid-template-columns: 1fr; gap: var(--sp-3); }
     }
   </style>
 </head>
@@ -812,7 +699,6 @@
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">FB</span>
         <span class="brand-title">FB Profile Crawler</span>
-        <span class="muted-xs mono">127.0.0.1</span>
       </div>
       <nav class="nav-tabs" aria-label="Primary">
         <button class="tab-btn active" data-view="launcher" type="button">Launcher &amp; Logs</button>
@@ -829,10 +715,10 @@
   <main class="page">
     <!-- VIEW 1: LAUNCHER & LOGS -->
     <section id="view-launcher" class="view active" aria-label="Launcher and Live Logs">
-      <div class="launcher-stack">
+      <div class="stack">
         <div>
           <h1 class="page-title">Crawl Launcher</h1>
-          <p class="muted" style="margin:0;">Queue public Facebook profile, page, or video URLs and watch structured logs as sections complete.</p>
+          <p class="muted" style="margin:4px 0 0;">Paste one or more Facebook profile or video URLs to start a crawl.</p>
         </div>
 
         <div class="panel">
@@ -844,7 +730,7 @@
             <textarea id="urls-input" placeholder="https://www.facebook.com/TinyTrouble3/&#10;https://www.facebook.com/profile.php?id=61596767847159"></textarea>
             <div class="field-header" style="margin-top:6px;margin-bottom:0;">
               <span id="url-count" class="muted-xs num">0 URLs</span>
-              <span class="muted-xs">Supports profile URLs, profile.php?id=..., and /reel/ links</span>
+              <span class="muted-xs">Profiles, profile.php?id=..., or /reel/ links</span>
             </div>
           </div>
 
@@ -861,7 +747,7 @@
 
           <div class="form-inline">
             <div>
-              <label class="field-label" for="max-items">Max items per section</label>
+              <label class="field-label" for="max-items">Max items / section</label>
               <input id="max-items" type="number" min="0" placeholder="Unlimited (0)" />
             </div>
             <div>
@@ -923,26 +809,21 @@
 
     <!-- VIEW 2: PROFILES & STATS -->
     <section id="view-dashboard" class="view" aria-label="Profiles and Statistics">
-      <div class="summary-strip">
+      <div class="scope-bar">
         <div>
-          <h1 class="page-title">Archive &amp; Statistics</h1>
-          <div id="summary-line" class="summary-sentence num">Loading archive summary...</div>
+          <h1 class="page-title" id="dash-title">All Profiles</h1>
+          <div class="muted" id="dash-subtitle">Overview of all crawled profiles and saved media.</div>
         </div>
-        <div id="media-summary" class="muted num"></div>
+        <div class="scope-controls">
+          <button type="button" class="btn-text" id="back-all-btn" style="display:none;">All profiles</button>
+          <select id="profile-scope" aria-label="Select profile scope">
+            <option value="__ALL__">All profiles</option>
+          </select>
+        </div>
       </div>
 
-      <div class="dash-layout">
-        <aside aria-label="Crawled profiles">
-          <div class="sidebar-head">
-            <span>Profiles</span>
-            <span id="profiles-count-lbl" class="num">0</span>
-          </div>
-          <div class="profile-list" id="profile-list"></div>
-        </aside>
-
-        <div id="profile-detail" class="reading-col">
-          <p class="muted">Select a crawled profile on the left to inspect its metadata, fill rates, About entries, and items.</p>
-        </div>
+      <div id="dash-content">
+        <p class="muted">No crawled profiles in output yet.</p>
       </div>
     </section>
   </main>
@@ -978,11 +859,9 @@
       stallLevel: 'None',
       stopReason: '—',
       overview: null,
-      selectedProfile: null,
+      scope: '__ALL__', // '__ALL__' or profile dir_name
       activeSectionTab: 'posts',
       itemSearch: '',
-      itemSort: 'newest',
-      itemMediaOnly: false,
       currentItems: [],
       runnerStatus: 'idle',
     };
@@ -1011,11 +890,11 @@
       return String(val).slice(0, 10);
     }
 
-    function sectionStatusText(summary, key) {
+    function sectionCrawledCount(summary, key) {
       const counts = (summary && summary.counts) || {};
       const stops = (summary && summary.stop_reasons) || {};
       if (Object.prototype.hasOwnProperty.call(counts, key) || Object.prototype.hasOwnProperty.call(stops, key)) {
-        return String(counts[key] ?? 0);
+        return counts[key] ?? 0;
       }
       return null;
     }
@@ -1034,10 +913,27 @@
       });
     });
 
-    $('refresh-btn').addEventListener('click', () => {
-      refreshOverview();
+    $('refresh-btn').addEventListener('click', () => refreshOverview());
+
+    $('profile-scope').addEventListener('change', (e) => {
+      setScope(e.target.value);
+    });
+    $('back-all-btn').addEventListener('click', () => {
+      setScope('__ALL__');
     });
 
+    function setScope(nextScope) {
+      state.scope = nextScope;
+      $('profile-scope').value = nextScope;
+      $('back-all-btn').style.display = nextScope === '__ALL__' ? 'none' : 'inline-block';
+      if (nextScope === '__ALL__') {
+        renderAllProfilesDashboard();
+      } else {
+        loadSingleProfileDashboard(nextScope);
+      }
+    }
+
+    // Launcher controls
     function getSelectedSections() {
       const checked = [...document.querySelectorAll('#section-checks input:checked')].map((el) => el.value);
       return checked.length ? checked.join(',') : 'all';
@@ -1149,13 +1045,9 @@
     function inspectLogTelemetry(entry) {
       const msg = String(entry.message || '');
       const stallMatch = msg.match(/stall(?:\s+level)?\s*[:=]?\s*(L[1-4]|RELOAD|JIGGLE|PAUSE|ABORT|\d+)/i);
-      if (stallMatch) {
-        state.stallLevel = stallMatch[1].toUpperCase();
-      }
+      if (stallMatch) state.stallLevel = stallMatch[1].toUpperCase();
       const stopMatch = msg.match(/\b(END_OF_FEED|CAP|INTERRUPTED|STALL_ABORT|BLOCKED|CIRCUIT_BREAKER|BUDGET_EXHAUSTED)\b/);
-      if (stopMatch) {
-        state.stopReason = stopMatch[1];
-      }
+      if (stopMatch) state.stopReason = stopMatch[1];
       updateTelemetry();
     }
 
@@ -1220,157 +1112,211 @@
       };
     }
 
-    // Dashboard Loading
+    // Overview & Dashboard
     async function refreshOverview() {
       const res = await fetch('/api/overview');
       const ov = await res.json();
       state.overview = ov;
       $('budget-pill').textContent = `Budget: ${ov.daily_budget.used} / ${ov.daily_budget.limit}`;
 
+      const sel = $('profile-scope');
+      const opts = [`<option value="__ALL__">All profiles (${ov.profiles.length})</option>`].concat(
+        ov.profiles.map((p) => `<option value="${escHtml(p.dir_name)}">${escHtml(p.name)}</option>`)
+      );
+      sel.innerHTML = opts.join('');
+      if (state.scope !== '__ALL__' && !ov.profiles.some((p) => p.dir_name === state.scope)) {
+        state.scope = '__ALL__';
+      }
+      sel.value = state.scope;
+      $('back-all-btn').style.display = state.scope === '__ALL__' ? 'none' : 'inline-block';
+
+      if (state.scope === '__ALL__') {
+        renderAllProfilesDashboard();
+      } else {
+        loadSingleProfileDashboard(state.scope);
+      }
+    }
+
+    function renderAllProfilesDashboard() {
+      const ov = state.overview;
+      if (!ov || !ov.profiles.length) {
+        $('dash-title').textContent = 'All Profiles';
+        $('dash-subtitle').textContent = 'Overview of all crawled profiles and saved media.';
+        $('dash-content').innerHTML = '<p class="muted">No crawled profiles in output yet. Use the Launcher tab to start a crawl.</p>';
+        return;
+      }
+
       const t = ov.totals;
       const m = ov.media_totals;
-      const mediaCount = m.done || 0;
-      $('summary-line').textContent =
-        `${t.profiles} profile${t.profiles === 1 ? '' : 's'}, ` +
-        `${t.posts} post${t.posts === 1 ? '' : 's'}, ` +
-        `${t.reels + t.videos} reel${(t.reels + t.videos) === 1 ? '' : 's'} and videos, ` +
-        `${t.photos} photo${t.photos === 1 ? '' : 's'}, ` +
-        `${mediaCount} media file${mediaCount === 1 ? '' : 's'}`;
-      $('media-summary').textContent = `Media: ${m.done || 0} saved, ${m.expired || 0} expired, ${m.failed || 0} failed`;
+      $('dash-title').textContent = 'All Profiles';
+      $('dash-subtitle').textContent = `${t.profiles} profile${t.profiles === 1 ? '' : 's'} crawled · Daily budget ${ov.daily_budget.used} / ${ov.daily_budget.limit}`;
 
-      $('profiles-count-lbl').textContent = String(ov.profiles.length);
-      $('profile-list').innerHTML = ov.profiles.length ? ov.profiles.map((p) => {
-        const counts = `${p.counts.posts || 0} posts · ${p.counts.reels || 0} reels · ${p.counts.videos || 0} videos · ${p.counts.photos || 0} photos`;
+      const statsHtml = `
+        <div class="stats-grid">
+          <div class="stat-box"><div class="stat-label">Profiles</div><div class="stat-value">${t.profiles}</div></div>
+          <div class="stat-box"><div class="stat-label">Posts</div><div class="stat-value">${t.posts}</div></div>
+          <div class="stat-box"><div class="stat-label">Reels</div><div class="stat-value">${t.reels}</div></div>
+          <div class="stat-box"><div class="stat-label">Videos</div><div class="stat-value">${t.videos}</div></div>
+          <div class="stat-box"><div class="stat-label">Photos</div><div class="stat-value">${t.photos}</div></div>
+          <div class="stat-box">
+            <div class="stat-label">Media Saved</div>
+            <div class="stat-value">${m.done || 0}</div>
+            ${(m.expired || m.failed) ? `<div class="stat-sub">${m.expired || 0} expired · ${m.failed || 0} failed</div>` : ''}
+          </div>
+        </div>`;
+
+      const rowsHtml = ov.profiles.map((p) => {
         const avatar = p.profile_photo_local_url
           ? `<img class="avatar-sm" src="${escHtml(p.profile_photo_local_url)}" alt="" />`
           : `<span class="initials-box initials-sm" aria-hidden="true">${escHtml(initialsFor(p.name))}</span>`;
         const handle = p.username ? '@' + escHtml(p.username) : escHtml(p.profile_id);
         return `
-          <button type="button" class="profile-row ${state.selectedProfile === p.dir_name ? 'selected' : ''}" data-key="${escHtml(p.dir_name)}">
-            ${avatar}
-            <div style="min-width:0;flex:1;">
-              <div class="profile-row-name">${escHtml(p.name)}</div>
-              <div class="profile-row-meta">${handle}${p.follower_count_text ? ' · ' + escHtml(p.follower_count_text) : ''}</div>
-              <div class="profile-row-counts">${counts}</div>
-            </div>
-          </button>`;
-      }).join('') : '<p class="muted" style="padding:12px 0;">No crawled profiles in output yet. Use the Launcher tab to start a crawl.</p>';
+          <tr class="clickable" data-key="${escHtml(p.dir_name)}">
+            <td>
+              <div style="display:flex;align-items:center;gap:10px;">
+                ${avatar}
+                <div>
+                  <div style="font-weight:600;">${escHtml(p.name)}</div>
+                  <div class="muted-xs">${handle}</div>
+                </div>
+              </div>
+            </td>
+            <td class="num-col">${escHtml(p.follower_count_text || '—')}</td>
+            <td class="num-col">${p.counts.posts ?? 0}</td>
+            <td class="num-col">${p.counts.reels ?? 0}</td>
+            <td class="num-col">${p.counts.videos ?? 0}</td>
+            <td class="num-col">${p.counts.photos ?? 0}</td>
+            <td class="num-col">${p.media_done ?? 0}</td>
+            <td>${escHtml(p.availability || 'OK')}</td>
+          </tr>`;
+      }).join('');
 
-      document.querySelectorAll('.profile-row').forEach((row) => {
-        row.addEventListener('click', () => selectProfile(row.dataset.key));
+      $('dash-content').innerHTML = `
+        ${statsHtml}
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Profile</th>
+                <th class="num-col">Followers</th>
+                <th class="num-col">Posts</th>
+                <th class="num-col">Reels</th>
+                <th class="num-col">Videos</th>
+                <th class="num-col">Photos</th>
+                <th class="num-col">Media</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>`;
+
+      document.querySelectorAll('tr.clickable[data-key]').forEach((tr) => {
+        tr.addEventListener('click', () => setScope(tr.dataset.key));
       });
-
-      if (!state.selectedProfile && ov.profiles.length) {
-        selectProfile(ov.profiles[0].dir_name);
-      } else if (state.selectedProfile && ov.profiles.some((p) => p.dir_name === state.selectedProfile)) {
-        selectProfile(state.selectedProfile);
-      } else if (!ov.profiles.length) {
-        $('profile-detail').innerHTML = '<p class="muted">No crawled profiles to display yet.</p>';
-      }
     }
 
-    async function selectProfile(key) {
-      state.selectedProfile = key;
-      document.querySelectorAll('.profile-row').forEach((r) => r.classList.toggle('selected', r.dataset.key === key));
+    async function loadSingleProfileDashboard(key) {
       const res = await fetch('/api/profiles/' + encodeURIComponent(key));
       if (!res.ok) return;
       const detail = await res.json();
-      renderProfileDetail(detail);
+      renderSingleProfileDashboard(detail, key);
       loadItems(key, state.activeSectionTab);
     }
 
-    function renderProfileDetail(detail) {
+    function renderSingleProfileDashboard(detail, key) {
       const c = detail.card;
       const s = detail.summary || {};
       const fillRates = s.count_fill_rate || {};
       const gaps = s.gaps || [];
-      const stopReasons = s.stop_reasons || {};
+      const mediaOverall = (s.media_counts && s.media_counts.overall) || {};
+
+      $('dash-title').textContent = c.name || c.profile_id;
+      $('dash-subtitle').textContent = c.username ? '@' + c.username : c.profile_id;
 
       const coverHtml = c.cover_photo_local_url
         ? `<img class="cover-banner" src="${escHtml(c.cover_photo_local_url)}" alt="" />`
         : '';
-
       const avatarHtml = c.profile_photo_local_url
         ? `<img class="avatar-lg" src="${escHtml(c.profile_photo_local_url)}" alt="" />`
         : `<span class="initials-box initials-lg" aria-hidden="true">${escHtml(initialsFor(c.name))}</span>`;
 
-      const fillHtml = Object.entries(fillRates).map(([sec, stats]) => {
-        if (!stats || !stats.total) return '';
-        const pct = Math.round((stats.reaction_count || 0) * 100);
-        const stop = stopReasons[sec] ? ` · ${stopReasons[sec]}` : '';
-        return `
-          <div class="fill-item">
-            <div class="fill-top">
-              <span>${escHtml(sec)} (${stats.total}${escHtml(stop)})</span>
-              <span class="num">${pct}% count fill</span>
+      const aboutBits = (detail.about || []).slice(0, 6).map((a) =>
+        `<span><strong>${escHtml(a.title || a.section_type || 'Info')}:</strong> ${escHtml((a.values || []).join(', '))}</span>`
+      ).join('');
+
+      const mainInfoHtml = `
+        <div class="main-info">
+          ${coverHtml}
+          <div class="main-info-body">
+            ${avatarHtml}
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;">
+                <h2 style="font-size:var(--text-title);">${escHtml(c.name)}</h2>
+                <span class="muted-xs">${escHtml(c.availability || 'OK')}</span>
+              </div>
+              <div class="info-meta">
+                ${c.follower_count_text ? `<span>${escHtml(c.follower_count_text)}</span>` : ''}
+                ${c.category ? `<span>${escHtml(c.category)}</span>` : ''}
+                ${c.url ? `<a href="${escHtml(c.url)}" target="_blank" rel="noreferrer">Source profile</a>` : ''}
+              </div>
+              ${c.bio ? `<p class="info-bio">${escHtml(c.bio)}</p>` : ''}
+              ${aboutBits ? `<div class="about-inline">${aboutBits}</div>` : ''}
             </div>
-            <div class="fill-rule-bg"><div class="fill-rule-fg ${pct < 90 ? 'warn' : ''}" style="width:${pct}%"></div></div>
+          </div>
+        </div>`;
+
+      const statBox = (sec, label) => {
+        const cnt = sectionCrawledCount(s, sec);
+        const fr = fillRates[sec];
+        const pct = fr && fr.total ? Math.round((fr.reaction_count || 0) * 100) : null;
+        return `
+          <div class="stat-box">
+            <div class="stat-label">${label}</div>
+            ${cnt === null
+              ? `<div class="stat-value is-empty">Not crawled yet</div>`
+              : `<div class="stat-value">${cnt}</div>`}
+            ${pct !== null ? `
+              <div class="stat-sub">${pct}% count fill</div>
+              <div class="stat-rule-bg"><div class="stat-rule-fg ${pct < 90 ? 'warn' : ''}" style="width:${pct}%"></div></div>` : ''}
           </div>`;
-      }).join('');
+      };
+
+      const mediaDone = mediaOverall.done ?? c.media_done ?? 0;
+      const mediaExp = mediaOverall.expired ?? 0;
+      const mediaFail = mediaOverall.failed ?? 0;
+      const statsHtml = `
+        <div class="stats-grid">
+          ${statBox('posts', 'Posts')}
+          ${statBox('reels', 'Reels')}
+          ${statBox('videos', 'Videos')}
+          ${statBox('photos', 'Photos')}
+          <div class="stat-box">
+            <div class="stat-label">Media Saved</div>
+            <div class="stat-value">${mediaDone}</div>
+            ${(mediaExp || mediaFail) ? `<div class="stat-sub">${mediaExp} expired · ${mediaFail} failed</div>` : ''}
+          </div>
+        </div>`;
 
       const gapsHtml = gaps.length
         ? `<div class="gaps-note"><div class="gaps-note-title">Known gaps</div><div>${gaps.map(escHtml).join(' ')}</div></div>`
         : '';
 
-      const aboutRows = (detail.about || []).slice(0, 8).map((a) => `
-        <dt>${escHtml(a.title || a.section_type || 'Detail')}</dt>
-        <dd>${escHtml((a.values || []).join(' · ') || '—')}</dd>
-      `).join('');
-
-      const stopSummary = Object.entries(stopReasons).map(([sec, reason]) => {
-        const help = STOP_REASON_HELP[reason] || '';
-        return `<span title="${escHtml(help)}">${escHtml(sec)}: <span class="mono">${escHtml(reason)}</span></span>`;
-      }).join(' · ');
-
       const secTabsHtml = ['posts', 'reels', 'videos', 'photos'].map((sec) => {
-        const cnt = sectionStatusText(s, sec);
+        const cnt = sectionCrawledCount(s, sec);
         const lbl = cnt === null ? `${sec} (not crawled)` : `${sec} (${cnt})`;
         return `<button type="button" class="sec-tab ${state.activeSectionTab === sec ? 'active' : ''}" data-sec="${sec}">${escHtml(lbl)}</button>`;
       }).join('');
 
-      $('profile-detail').innerHTML = `
-        ${coverHtml}
-        <div class="profile-head">
-          ${avatarHtml}
-          <div style="min-width:0;flex:1;">
-            <div class="profile-title-row">
-              <h2 class="page-title" style="margin:0;">${escHtml(c.name)}</h2>
-              <span class="muted-xs">${escHtml(c.availability)}</span>
-              ${c.category ? `<span class="muted-xs">· ${escHtml(c.category)}</span>` : ''}
-            </div>
-            <div class="muted" style="margin-top:2px;">
-              ${escHtml(c.follower_count_text || (c.username ? '@' + c.username : c.profile_id))}
-              ${c.url ? ` · <a href="${escHtml(c.url)}" target="_blank" rel="noreferrer">Source profile</a>` : ''}
-            </div>
-            ${stopSummary ? `<div class="muted-xs" style="margin-top:4px;">Stop reasons: ${stopSummary}</div>` : ''}
-            ${c.bio ? `<p class="profile-bio">${escHtml(c.bio)}</p>` : ''}
-          </div>
-        </div>
-
+      $('dash-content').innerHTML = `
+        ${mainInfoHtml}
+        ${statsHtml}
         ${gapsHtml}
-        ${fillHtml ? `<div class="fill-list">${fillHtml}</div>` : ''}
-        ${aboutRows ? `<dl class="about-dl">${aboutRows}</dl>` : ''}
-
         <div class="section-bar">
           <div class="sec-tabs" id="sec-tabs">${secTabsHtml}</div>
+          <input id="item-search" type="text" placeholder="Search captions" value="${escHtml(state.itemSearch)}" style="width:210px;padding:5px 10px;font-size:13px;" />
         </div>
-
-        <div class="table-tools">
-          <div class="sort-links">
-            <span class="muted-xs">Sort:</span>
-            <button type="button" class="btn-text ${state.itemSort === 'newest' ? 'active' : ''}" data-sort="newest">Newest</button>
-            <button type="button" class="btn-text ${state.itemSort === 'reactions' ? 'active' : ''}" data-sort="reactions">Reactions</button>
-            <button type="button" class="btn-text ${state.itemSort === 'comments' ? 'active' : ''}" data-sort="comments">Comments</button>
-            <button type="button" class="btn-text ${state.itemSort === 'shares' ? 'active' : ''}" data-sort="shares">Shares</button>
-            <span class="muted-xs" style="margin-left:8px;">Filter:</span>
-            <button type="button" class="btn-text ${!state.itemMediaOnly ? 'active' : ''}" data-media="all">All</button>
-            <button type="button" class="btn-text ${state.itemMediaOnly ? 'active' : ''}" data-media="only">With media</button>
-          </div>
-          <input id="item-search" type="text" placeholder="Search captions" value="${escHtml(state.itemSearch)}" style="width:200px;padding:4px 10px;font-size:13px;" />
-        </div>
-
-        <div id="items-container" data-crawled="${sectionStatusText(s, state.activeSectionTab) !== null ? '1' : '0'}"></div>
-      `;
+        <div id="items-container" data-crawled="${sectionCrawledCount(s, state.activeSectionTab) !== null ? '1' : '0'}"></div>`;
 
       document.querySelectorAll('#sec-tabs .sec-tab').forEach((b) => {
         b.addEventListener('click', () => {
@@ -1379,27 +1325,9 @@
           b.classList.add('active');
           const container = $('items-container');
           if (container) {
-            container.dataset.crawled = sectionStatusText(s, state.activeSectionTab) !== null ? '1' : '0';
+            container.dataset.crawled = sectionCrawledCount(s, state.activeSectionTab) !== null ? '1' : '0';
           }
           loadItems(key, state.activeSectionTab);
-        });
-      });
-
-      document.querySelectorAll('.sort-links [data-sort]').forEach((b) => {
-        b.addEventListener('click', () => {
-          state.itemSort = b.dataset.sort;
-          document.querySelectorAll('.sort-links [data-sort]').forEach((x) => x.classList.remove('active'));
-          b.classList.add('active');
-          renderItemsView();
-        });
-      });
-
-      document.querySelectorAll('.sort-links [data-media]').forEach((b) => {
-        b.addEventListener('click', () => {
-          state.itemMediaOnly = b.dataset.media === 'only';
-          document.querySelectorAll('.sort-links [data-media]').forEach((x) => x.classList.remove('active'));
-          b.classList.add('active');
-          renderItemsView();
         });
       });
 
@@ -1429,23 +1357,12 @@
       if (!container) return;
       const section = state.activeSectionTab;
       const isCrawled = container.dataset.crawled === '1';
-
-      let items = [...state.currentItems];
-      if (state.itemMediaOnly) {
-        items = items.filter((it) => Boolean(itemMediaSrc(it)));
-      }
-      if (state.itemSort === 'reactions') {
-        items.sort((a, b) => (b.reaction_count ?? -1) - (a.reaction_count ?? -1));
-      } else if (state.itemSort === 'comments') {
-        items.sort((a, b) => (b.comment_count ?? -1) - (a.comment_count ?? -1));
-      } else if (state.itemSort === 'shares') {
-        items.sort((a, b) => (b.share_count ?? -1) - (a.share_count ?? -1));
-      }
+      const items = state.currentItems;
 
       if (!items.length) {
         container.innerHTML = !isCrawled && !state.itemSearch
           ? '<p class="muted">Not crawled yet.</p>'
-          : `<p class="muted">No ${escHtml(section)} items matched.</p>`;
+          : `<p class="muted">No ${escHtml(section)} items found.</p>`;
         return;
       }
 
@@ -1464,8 +1381,8 @@
       }
 
       container.innerHTML = `
-        <div class="items-table-wrap">
-          <table class="items-table">
+        <div class="table-wrap table-scroll">
+          <table class="data-table">
             <thead>
               <tr>
                 <th style="width:96px;">Date</th>

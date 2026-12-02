@@ -141,15 +141,18 @@ def create_server(
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                 self.send_header("Content-Length", str(chunk_len))
                 self.end_headers()
-                with file_path.open("rb") as fh:
-                    fh.seek(start)
-                    remaining = chunk_len
-                    while remaining > 0:
-                        buf = fh.read(min(65536, remaining))
-                        if not buf:
-                            break
-                        self.wfile.write(buf)
-                        remaining -= len(buf)
+                try:
+                    with file_path.open("rb") as fh:
+                        fh.seek(start)
+                        remaining = chunk_len
+                        while remaining > 0:
+                            buf = fh.read(min(65536, remaining))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            remaining -= len(buf)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
                 return
 
             self.send_response(HTTPStatus.OK)
@@ -157,12 +160,15 @@ def create_server(
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(size))
             self.end_headers()
-            with file_path.open("rb") as fh:
-                while True:
-                    buf = fh.read(65536)
-                    if not buf:
-                        break
-                    self.wfile.write(buf)
+            try:
+                with file_path.open("rb") as fh:
+                    while True:
+                        buf = fh.read(65536)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
 
         def _serve_sse(self) -> None:
             self.send_response(HTTPStatus.OK)
