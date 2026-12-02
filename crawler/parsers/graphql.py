@@ -1,2 +1,996 @@
 """Parser for intercepted Facebook /api/graphql/ response payloads."""
 
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from datetime import datetime, timezone
+from typing import Any
+
+from crawler.models import (
+    AboutSection,
+    MediaAsset,
+    PageInfo,
+    Photo,
+    Post,
+    Profile,
+    Video,
+)
+
+logger = logging.getLogger(__name__)
+
+_XSSI_PREFIX = "for (;;);"
+_COMPACT_COUNT_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*([KMB])?\b", re.IGNORECASE)
+_MULTIPLIERS = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
+
+PayloadInput = Sequence[dict[str, Any]] | str
+
+
+def parse_response(text: str) -> list[dict[str, Any]]:
+    """Parse single-JSON or newline-delimited multi-JSON GraphQL response text."""
+    if not text or not text.strip():
+        return []
+
+    cleaned = _strip_xssi(text)
+    if not cleaned:
+        return []
+
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        parsed = None
+
+    if parsed is not None:
+        if isinstance(parsed, dict):
+            return [parsed]
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+        logger.warning("Unexpected top-level JSON type %s in GraphQL response", type(parsed).__name__)
+        return []
+
+    objects: list[dict[str, Any]] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        candidate = _strip_xssi(raw_line)
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError as exc:
+            logger.warning("Skipping malformed JSON line %d: %s", line_no, exc)
+            continue
+        if isinstance(obj, dict):
+            objects.append(obj)
+        else:
+            logger.warning("Skipping non-object JSON on line %d", line_no)
+    return objects
+
+
+def _strip_xssi(text: str) -> str:
+    """Remove Facebook's anti-XSSI prefix if present."""
+    stripped = text.lstrip()
+    if stripped.startswith(_XSSI_PREFIX):
+        return stripped[len(_XSSI_PREFIX) :].lstrip()
+    return stripped
+
+
+def _ensure_objects(payload: PayloadInput) -> list[dict[str, Any]]:
+    """Normalize raw string or pre-parsed list into a list of dicts."""
+    if isinstance(payload, str):
+        return parse_response(payload)
+    return [obj for obj in payload if isinstance(obj, dict)]
+
+
+def iter_dicts(root: Any) -> Iterator[dict[str, Any]]:
+    """Iteratively yield every dict inside an arbitrary nested JSON structure."""
+    stack: list[Any] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            yield current
+            for value in reversed(list(current.values())):
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+
+
+def find_nodes(
+    root: Any,
+    *,
+    typename: str | None = None,
+    required_keys: Iterable[str] = (),
+    predicate: Callable[[dict[str, Any]], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Find all dicts in root matching __typename, required_keys, and/or predicate."""
+    req = tuple(required_keys)
+    matches: list[dict[str, Any]] = []
+    for node in iter_dicts(root):
+        if typename is not None and node.get("__typename") != typename:
+            continue
+        if req and not all(key in node for key in req):
+            continue
+        if predicate is not None and not predicate(node):
+            continue
+        matches.append(node)
+    return matches
+
+
+def to_utc_datetime(raw_ts: Any) -> datetime | None:
+    """Convert a Unix epoch timestamp (seconds or ms) to timezone-aware UTC datetime."""
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    try:
+        value = float(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    if value > 1e12:
+        value /= 1000.0
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_compact_count(raw_value: Any) -> int | None:
+    """Parse an int or compact Facebook count string (e.g. '1.7K friends', '236K') into int."""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    if isinstance(raw_value, (int, float)):
+        return int(raw_value)
+    if not isinstance(raw_value, str):
+        return None
+    match = _COMPACT_COUNT_RE.search(raw_value)
+    if not match:
+        return None
+    number_str = match.group(1).replace(",", "")
+    suffix = (match.group(2) or "").upper()
+    try:
+        base = float(number_str)
+    except ValueError:
+        return None
+    return int(round(base * _MULTIPLIERS.get(suffix, 1)))
+
+
+def _iter_dicts_with_key(root: Any) -> Iterator[tuple[str | None, dict[str, Any]]]:
+    """Yield (enclosing_key, dict_node) iteratively across nested dicts and lists."""
+    stack: list[tuple[str | None, Any]] = [(None, root)]
+    while stack:
+        key_name, current = stack.pop()
+        if isinstance(current, dict):
+            yield key_name, current
+            for k, value in reversed(list(current.items())):
+                if isinstance(value, (dict, list)):
+                    stack.append((k, value))
+        elif isinstance(current, list):
+            for item in reversed(current):
+                if isinstance(item, (dict, list)):
+                    stack.append((key_name, item))
+
+
+def extract_page_info(
+    objs: Sequence[dict[str, Any]],
+    *,
+    prefer_keys: tuple[str, ...] = (),
+) -> PageInfo:
+    """Extract the most relevant PageInfo across primary and deferred GraphQL objects."""
+    candidates: list[tuple[int, dict[str, Any]]] = []
+
+    for obj in objs:
+        path = obj.get("path")
+        path_tokens = {str(part) for part in path} if isinstance(path, list) else set()
+        label = str(obj.get("label") or "")
+
+        data = obj.get("data")
+        if isinstance(data, dict) and isinstance(data.get("page_info"), dict):
+            score = 30
+            if prefer_keys and any(k in path_tokens or k in label for k in prefer_keys):
+                score += 50
+            if "timeline_nav_app_sections" in path_tokens and not any(
+                k in path_tokens for k in ("pageItems", "aggregated_fb_shorts")
+            ):
+                score -= 25
+            candidates.append((score, data["page_info"]))
+
+        for parent_key, parent in _iter_dicts_with_key(obj):
+            pi = parent.get("page_info")
+            if not isinstance(pi, dict):
+                continue
+            if not ("has_next_page" in pi or "end_cursor" in pi):
+                continue
+            score = 10
+            if prefer_keys and parent_key in prefer_keys:
+                score += 60
+            if parent_key in ("aggregated_fb_shorts", "timeline_list_feed_units", "pageItems", "profile_tile_sections"):
+                score += 30
+            if parent_key == "timeline_nav_app_sections":
+                score -= 25
+            if parent_key == "items" and "end_cursor" not in pi:
+                score -= 20
+            if pi.get("end_cursor"):
+                score += 5
+            candidates.append((score, pi))
+
+    if not candidates:
+        return PageInfo()
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    best = candidates[0][1]
+    return PageInfo(
+        end_cursor=_as_str(best.get("end_cursor")),
+        has_next_page=bool(best.get("has_next_page", False)),
+    )
+
+
+def _as_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _edge_index_from_path(path: Any) -> int | None:
+    """Extract the edge index from a Relay deferred-chunk path like [..., 'edges', 2, ...]."""
+    if not isinstance(path, list):
+        return None
+    for idx, token in enumerate(path[:-1]):
+        if token == "edges" and isinstance(path[idx + 1], int):
+            return path[idx + 1]
+    return None
+
+
+def _group_deferred_by_edge(objs: Sequence[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
+    """Group deferred JSON objects by their parent edge index when present in path."""
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for obj in objs[1:]:
+        edge_idx = _edge_index_from_path(obj.get("path"))
+        if edge_idx is not None:
+            grouped.setdefault(edge_idx, []).append(obj)
+    return grouped
+
+
+def _extract_uri(node: Any) -> str | None:
+    if isinstance(node, dict):
+        return _as_str(node.get("uri") or node.get("url"))
+    return _as_str(node)
+
+
+def _extract_text(node: Any) -> str | None:
+    if isinstance(node, str):
+        return _as_str(node)
+    if isinstance(node, dict):
+        return _as_str(node.get("text"))
+    return None
+
+
+def parse_header(payload: PayloadInput) -> tuple[list[Profile], PageInfo]:
+    """Parse profile header payloads into (list[Profile], PageInfo)."""
+    objs = _ensure_objects(payload)
+    page_info = extract_page_info(objs)
+    profiles_by_id: dict[str, Profile] = {}
+
+    fallback_profile_photo: str | None = None
+    for pp_node in find_nodes(objs, required_keys=("profile_photo",)):
+        pp = pp_node.get("profile_photo")
+        if isinstance(pp, dict):
+            uri = _extract_uri(pp.get("viewer_image")) or _extract_uri(pp.get("image"))
+            if uri:
+                fallback_profile_photo = uri
+                break
+
+    candidate_users: list[dict[str, Any]] = []
+    for node in find_nodes(objs, required_keys=("profile_header_renderer",)):
+        phr = node.get("profile_header_renderer")
+        if isinstance(phr, dict) and isinstance(phr.get("user"), dict):
+            candidate_users.append(phr["user"])
+    for node in find_nodes(
+        objs,
+        predicate=lambda d: bool(
+            d.get("id")
+            and (
+                "profilePicLarge" in d
+                or "cover_photo" in d
+                or "profile_social_context" in d
+                or d.get("__isProfile") in ("User", "Page")
+            )
+        ),
+    ):
+        candidate_users.append(node)
+
+    for user in candidate_users:
+        raw_id = _as_str(user.get("id"))
+        if not raw_id:
+            logger.debug("Skipping header candidate without id")
+            continue
+
+        profile_pic = (
+            _extract_uri(user.get("profilePicLarge"))
+            or _extract_uri(user.get("profilePicMedium"))
+            or _extract_uri(user.get("profilePic160"))
+            or fallback_profile_photo
+        )
+        cover_url = None
+        cover_obj = user.get("cover_photo")
+        if isinstance(cover_obj, dict) and isinstance(cover_obj.get("photo"), dict):
+            cover_url = _extract_uri(cover_obj["photo"].get("image"))
+
+        follower_count = None
+        follower_text = None
+        friend_count = None
+        friend_text = None
+
+        social_ctx = user.get("profile_social_context")
+        if isinstance(social_ctx, dict):
+            for entry in social_ctx.get("content") or []:
+                if not isinstance(entry, dict):
+                    continue
+                txt = _extract_text(entry.get("text"))
+                if not txt:
+                    continue
+                lower = txt.lower()
+                if "follower" in lower:
+                    follower_text = follower_text or txt
+                    follower_count = follower_count if follower_count is not None else parse_compact_count(txt)
+                elif "friend" in lower:
+                    friend_text = friend_text or txt
+                    friend_count = friend_count if friend_count is not None else parse_compact_count(txt)
+
+        candidate = Profile(
+            id=raw_id,
+            name=_as_str(user.get("name")),
+            username=_as_str(user.get("username_for_profile")),
+            url=_as_str(user.get("url")),
+            bio=_as_str(user.get("bio")) or _extract_text(user.get("profile_status_text")),
+            category=_as_str(user.get("category_name")),
+            follower_count=follower_count,
+            follower_count_text=follower_text,
+            friend_count=friend_count,
+            friend_count_text=friend_text,
+            profile_photo_url=profile_pic,
+            cover_photo_url=cover_url,
+        )
+
+        existing = profiles_by_id.get(raw_id)
+        if existing is None:
+            profiles_by_id[raw_id] = candidate
+        else:
+            profiles_by_id[raw_id] = _merge_models(existing, candidate)
+
+    return list(profiles_by_id.values()), page_info
+
+
+def parse_about(payload: PayloadInput) -> tuple[list[AboutSection], PageInfo]:
+    """Parse About tab and ProfileTileSection payloads into (list[AboutSection], PageInfo)."""
+    objs = _ensure_objects(payload)
+    page_info = extract_page_info(
+        objs,
+        prefer_keys=("profile_tile_sections", "about_app_sections", "timeline_nav_app_sections"),
+    )
+    sections_by_id: dict[str, AboutSection] = {}
+
+    for container in find_nodes(objs, required_keys=("profile_field_sections",)):
+        for sec in container.get("profile_field_sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            sec_id = _as_str(sec.get("id"))
+            if not sec_id:
+                logger.debug("Skipping profile_field_section without id")
+                continue
+            fields: list[dict[str, str | None]] = []
+            values: list[str] = []
+
+            field_nodes = (sec.get("profile_fields") or {}).get("nodes") or []
+            for fnode in field_nodes:
+                if not isinstance(fnode, dict):
+                    continue
+                val = _extract_text(fnode.get("title"))
+                ftype = _as_str(fnode.get("field_type"))
+                link_url = _as_str(fnode.get("link_url"))
+                list_items: list[str] = []
+                for grp in fnode.get("list_item_groups") or []:
+                    if not isinstance(grp, dict):
+                        continue
+                    for li in grp.get("list_items") or []:
+                        if not isinstance(li, dict):
+                            continue
+                        li_txt = _extract_text(li.get("text"))
+                        if li_txt:
+                            list_items.append(li_txt)
+                field_entry: dict[str, str | None] = {
+                    "id": _as_str(fnode.get("id")),
+                    "field_type": ftype,
+                    "value": val,
+                    "link_url": link_url,
+                    "detail": "; ".join(list_items) if list_items else None,
+                }
+                fields.append(field_entry)
+                if val:
+                    values.append(val)
+                for item in list_items:
+                    if item not in values:
+                        values.append(item)
+
+            section = AboutSection(
+                id=sec_id,
+                section_type=_as_str(sec.get("field_section_type")),
+                title=_extract_text(sec.get("title")),
+                subtitle=_extract_text(sec.get("subtitle")),
+                values=values,
+                fields=fields,
+            )
+            sections_by_id[sec_id] = section
+
+    for tile in find_nodes(objs, typename="ProfileTileSection"):
+        tile_id = _as_str(tile.get("id"))
+        if not tile_id:
+            continue
+        tile_type = _as_str(tile.get("profile_tile_section_type"))
+        if tile_type == "PHOTOS":
+            continue
+        values = []
+        fields = []
+        views = (tile.get("profile_tile_views") or {}).get("nodes") or []
+        for view_wrap in views:
+            if not isinstance(view_wrap, dict):
+                continue
+            renderer = view_wrap.get("view_style_renderer") or {}
+            items = ((renderer.get("view") or {}).get("profile_tile_items") or {}).get("nodes") or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                target = item
+                dtir = item.get("directory_tile_item_renderer")
+                if isinstance(dtir, dict) and isinstance(dtir.get("tile_item"), dict):
+                    target = dtir["tile_item"]
+
+                node_obj = target.get("node") if isinstance(target.get("node"), dict) else {}
+                item_title = target.get("item_title") if isinstance(target.get("item_title"), dict) else {}
+                item_subtitle = target.get("item_subtitle") if isinstance(target.get("item_subtitle"), dict) else {}
+                title_inner = item_title.get("text") if isinstance(item_title.get("text"), dict) else item_title
+
+                item_text = (
+                    _extract_text(title_inner)
+                    or _extract_text(target.get("text"))
+                    or _extract_text(target.get("title"))
+                    or _extract_text(node_obj.get("name"))
+                )
+                item_url = _as_str(target.get("url") or target.get("link_url") or node_obj.get("url"))
+                if not item_url and isinstance(title_inner, dict):
+                    for rng in title_inner.get("ranges") or []:
+                        if isinstance(rng, dict) and isinstance(rng.get("entity"), dict):
+                            item_url = _as_str(rng["entity"].get("url"))
+                            if item_url:
+                                break
+                detail = _extract_text(item_subtitle.get("text") if isinstance(item_subtitle.get("text"), dict) else item_subtitle) or _extract_text(target.get("subtitle"))
+                if item_text:
+                    values.append(item_text)
+                if item_text or item_url:
+                    fields.append(
+                        {
+                            "id": _as_str(target.get("id") or node_obj.get("id")),
+                            "field_type": tile_type,
+                            "value": item_text,
+                            "link_url": item_url,
+                            "detail": detail,
+                        }
+                    )
+
+        sections_by_id[tile_id] = AboutSection(
+            id=tile_id,
+            section_type=tile_type,
+            title=_extract_text(tile.get("title")),
+            subtitle=_extract_text(tile.get("subtitle")),
+            url=_as_str(tile.get("url")),
+            values=values,
+            fields=fields,
+        )
+
+    return list(sections_by_id.values()), page_info
+
+
+def parse_posts_page(payload: PayloadInput) -> tuple[list[Post], PageInfo]:
+    """Parse timeline feed and refetch payloads into (list[Post], PageInfo)."""
+    objs = _ensure_objects(payload)
+    page_info = extract_page_info(objs, prefer_keys=("timeline_list_feed_units",))
+    deferred_by_edge = _group_deferred_by_edge(objs)
+    posts_by_id: dict[str, Post] = {}
+
+    story_sources: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    seen_story_obj_ids: set[int] = set()
+
+    for feed in find_nodes(objs, required_keys=("timeline_list_feed_units",)):
+        units = feed.get("timeline_list_feed_units")
+        if not isinstance(units, dict):
+            continue
+        for edge_idx, edge in enumerate(units.get("edges") or []):
+            if not isinstance(edge, dict):
+                continue
+            node = edge.get("node")
+            if isinstance(node, dict) and node.get("__typename") == "Story":
+                seen_story_obj_ids.add(id(node))
+                story_sources.append((node, deferred_by_edge.get(edge_idx, [])))
+
+    for obj in objs:
+        data = obj.get("data")
+        if isinstance(data, dict) and isinstance(data.get("node"), dict):
+            node = data["node"]
+            if node.get("__typename") == "Story" and id(node) not in seen_story_obj_ids:
+                seen_story_obj_ids.add(id(node))
+                edge_idx = _edge_index_from_path(obj.get("path"))
+                extra = deferred_by_edge.get(edge_idx, []) if edge_idx is not None else []
+                story_sources.append((node, extra))
+
+    for story in find_nodes(objs, typename="Story"):
+        if id(story) in seen_story_obj_ids:
+            continue
+        if story.get("post_id") and (story.get("creation_time") or story.get("permalink_url")):
+            seen_story_obj_ids.add(id(story))
+            story_sources.append((story, []))
+
+    for story_node, extra_chunks in story_sources:
+        post = _extract_post(story_node, extra_chunks)
+        if post is None:
+            continue
+        existing = posts_by_id.get(post.id)
+        if existing is None:
+            posts_by_id[post.id] = post
+        else:
+            posts_by_id[post.id] = _merge_posts(existing, post)
+
+    return list(posts_by_id.values()), page_info
+
+
+def _extract_post(story: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> Post | None:
+    """Build a Post from a Story node and any correlated deferred chunks."""
+    roots: list[Any] = [story, *extra_chunks]
+    raw_id = _as_str(story.get("post_id"))
+    if not raw_id:
+        for candidate in iter_dicts(roots):
+            raw_id = _as_str(candidate.get("post_id"))
+            if raw_id:
+                break
+    if not raw_id:
+        raw_id = _as_str(story.get("id"))
+    if not raw_id:
+        logger.debug("Skipping Story node with missing post_id/id")
+        return None
+
+    node_id = _as_str(story.get("id"))
+    permalink = _as_str(story.get("permalink_url") or story.get("url"))
+    created_at = to_utc_datetime(story.get("creation_time"))
+
+    text = _extract_story_message(roots)
+    owner_id, owner_name = _extract_story_owner(story, roots)
+    image_urls, video_urls, media_assets = _extract_story_media(roots)
+    reactions, comments, shares = _extract_story_counts(roots)
+
+    return Post(
+        id=raw_id,
+        node_id=node_id if node_id != raw_id else None,
+        owner_id=owner_id,
+        owner_name=owner_name,
+        permalink=permalink,
+        text=text,
+        created_at=created_at,
+        image_urls=image_urls,
+        video_urls=video_urls,
+        media=media_assets,
+        reaction_count=reactions,
+        comment_count=comments,
+        share_count=shares,
+    )
+
+
+def _extract_story_message(roots: list[Any]) -> str | None:
+    for node in iter_dicts(roots):
+        msg = node.get("message")
+        txt = _extract_text(msg)
+        if txt:
+            return txt
+    return None
+
+
+def _extract_story_owner(story: dict[str, Any], roots: list[Any]) -> tuple[str | None, str | None]:
+    for source in [story, *roots]:
+        for node in iter_dicts(source):
+            actors = node.get("actors")
+            if isinstance(actors, list) and actors and isinstance(actors[0], dict):
+                oid = _as_str(actors[0].get("id"))
+                oname = _as_str(actors[0].get("name"))
+                if oid or oname:
+                    return oid, oname
+            fb = node.get("feedback")
+            if isinstance(fb, dict) and isinstance(fb.get("owning_profile"), dict):
+                op = fb["owning_profile"]
+                oid = _as_str(op.get("id"))
+                oname = _as_str(op.get("name"))
+                if oid or oname:
+                    return oid, oname
+    return None, None
+
+
+def _extract_story_media(roots: list[Any]) -> tuple[list[str], list[str], list[MediaAsset]]:
+    image_urls: list[str] = []
+    video_urls: list[str] = []
+    media_assets: list[MediaAsset] = []
+    seen_asset_keys: set[tuple[str, str]] = set()
+
+    for node in iter_dicts(roots):
+        typename = node.get("__typename")
+        if typename == "Photo":
+            img_info = node.get("photo_image") or node.get("viewer_image") or node.get("image")
+            uri = _extract_uri(img_info)
+            if uri:
+                if uri not in image_urls:
+                    image_urls.append(uri)
+                asset_id = _as_str(node.get("id")) or uri
+                if ("image", asset_id) not in seen_asset_keys:
+                    seen_asset_keys.add(("image", asset_id))
+                    dims = img_info if isinstance(img_info, dict) else {}
+                    media_assets.append(
+                        MediaAsset(
+                            id=asset_id,
+                            media_type="image",
+                            url=uri,
+                            width=_as_int(dims.get("width")),
+                            height=_as_int(dims.get("height")),
+                            accessibility_caption=_as_str(node.get("accessibility_caption")),
+                        )
+                    )
+        elif typename == "Video":
+            prog_urls = _extract_progressive_urls(node)
+            for purl in prog_urls:
+                if purl not in video_urls:
+                    video_urls.append(purl)
+            primary = prog_urls[0] if prog_urls else None
+            if primary or node.get("id"):
+                asset_id = _as_str(node.get("id")) or (primary or "")
+                if asset_id and ("video", asset_id) not in seen_asset_keys:
+                    seen_asset_keys.add(("video", asset_id))
+                    media_assets.append(
+                        MediaAsset(
+                            id=asset_id,
+                            media_type="video",
+                            url=primary,
+                            width=_as_int(node.get("width")),
+                            height=_as_int(node.get("height")),
+                            duration_ms=_as_int(node.get("playable_duration_in_ms")),
+                        )
+                    )
+    return image_urls, video_urls, media_assets
+
+
+def _extract_progressive_urls(video_node: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    for sub in iter_dicts(video_node):
+        prog_list = sub.get("progressive_urls")
+        if isinstance(prog_list, list):
+            for entry in prog_list:
+                if isinstance(entry, dict):
+                    u = _as_str(entry.get("progressive_url"))
+                    if u and u not in urls:
+                        urls.append(u)
+        single = _as_str(sub.get("progressive_url"))
+        if single and single not in urls:
+            urls.append(single)
+    return urls
+
+
+def _extract_story_counts(roots: list[Any]) -> tuple[int | None, int | None, int | None]:
+    reactions: int | None = None
+    comments: int | None = None
+    shares: int | None = None
+
+    for node in iter_dicts(roots):
+        if reactions is None:
+            rc = node.get("reaction_count")
+            if isinstance(rc, dict) and "count" in rc:
+                reactions = _as_int(rc.get("count"))
+            elif isinstance(rc, (int, float)):
+                reactions = _as_int(rc)
+        if comments is None:
+            cri = node.get("comment_rendering_instance")
+            if isinstance(cri, dict) and isinstance(cri.get("comments"), dict):
+                comments = _as_int(cri["comments"].get("total_count"))
+            elif "total_comment_count" in node:
+                comments = _as_int(node.get("total_comment_count"))
+        if shares is None:
+            sc = node.get("share_count")
+            if isinstance(sc, dict) and "count" in sc:
+                shares = _as_int(sc.get("count"))
+            elif isinstance(sc, (int, float)):
+                shares = _as_int(sc)
+        if reactions is not None and comments is not None and shares is not None:
+            break
+
+    return reactions, comments, shares
+
+
+def parse_reels_page(payload: PayloadInput) -> tuple[list[Video], PageInfo]:
+    """Parse Reels or Video section payloads into (list[Video], PageInfo)."""
+    objs = _ensure_objects(payload)
+    page_info = extract_page_info(objs, prefer_keys=("aggregated_fb_shorts", "pageItems"))
+    deferred_by_edge = _group_deferred_by_edge(objs)
+    videos_by_id: dict[str, Video] = {}
+
+    reel_entries: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    seen_nodes: set[int] = set()
+
+    for container in find_nodes(objs, required_keys=("aggregated_fb_shorts",)):
+        shorts = container.get("aggregated_fb_shorts")
+        if not isinstance(shorts, dict):
+            continue
+        for edge_idx, edge in enumerate(shorts.get("edges") or []):
+            if not isinstance(edge, dict):
+                continue
+            prn = edge.get("profile_reel_node")
+            node = prn.get("node") if isinstance(prn, dict) else edge.get("node")
+            if isinstance(node, dict):
+                seen_nodes.add(id(node))
+                reel_entries.append((node, deferred_by_edge.get(edge_idx, [])))
+
+    for prn_wrap in find_nodes(objs, required_keys=("profile_reel_node",)):
+        prn = prn_wrap.get("profile_reel_node")
+        node = prn.get("node") if isinstance(prn, dict) else None
+        if isinstance(node, dict) and id(node) not in seen_nodes:
+            seen_nodes.add(id(node))
+            reel_entries.append((node, []))
+
+    for reel_node, extra_chunks in reel_entries:
+        video = _extract_reel_video(reel_node, extra_chunks)
+        if video is None:
+            continue
+        existing = videos_by_id.get(video.id)
+        if existing is None:
+            videos_by_id[video.id] = video
+        else:
+            videos_by_id[video.id] = _merge_models(existing, video)
+
+    # Fallback for generic Video nodes when payload is not wrapped in aggregated_fb_shorts
+    if not videos_by_id:
+        for vnode in find_nodes(objs, typename="Video"):
+            vid = _as_str(vnode.get("id"))
+            if not vid:
+                continue
+            prog_urls = _extract_progressive_urls(vnode)
+            permalink = _as_str(vnode.get("permalink_url") or vnode.get("shareable_url"))
+            is_reel = bool(permalink and "/reel/" in permalink)
+            thumb = _extract_uri((vnode.get("preferred_thumbnail") or {}).get("image")) or _extract_uri(
+                vnode.get("thumbnailImage")
+            )
+            owner = vnode.get("owner") if isinstance(vnode.get("owner"), dict) else {}
+            view_text = _as_str(vnode.get("play_count_reduced"))
+            view_count = _as_int(vnode.get("play_count") or vnode.get("video_view_count")) or parse_compact_count(
+                view_text
+            )
+            candidate = Video(
+                id=vid,
+                is_reel=is_reel,
+                owner_id=_as_str(owner.get("id")),
+                permalink=permalink,
+                created_at=to_utc_datetime(vnode.get("created_time")),
+                progressive_url=prog_urls[0] if prog_urls else None,
+                progressive_urls=prog_urls,
+                thumbnail_url=thumb,
+                duration_ms=_as_int(vnode.get("playable_duration_in_ms")),
+                duration_seconds=_as_float(vnode.get("length_in_second")),
+                view_count=view_count,
+                view_count_text=view_text,
+            )
+            existing = videos_by_id.get(vid)
+            videos_by_id[vid] = candidate if existing is None else _merge_models(existing, candidate)
+
+    return list(videos_by_id.values()), page_info
+
+
+def _extract_reel_video(reel_node: dict[str, Any], extra_chunks: list[dict[str, Any]]) -> Video | None:
+    """Build a Video model from a reel Story node and its deferred feedback chunks."""
+    roots: list[Any] = [reel_node, *extra_chunks]
+    video_nodes = find_nodes(roots, typename="Video")
+    media_node = video_nodes[0] if video_nodes else {}
+
+    vid = _as_str(media_node.get("id"))
+    if not vid and isinstance(reel_node.get("video"), dict):
+        vid = _as_str(reel_node["video"].get("id"))
+    post_id = _as_str(reel_node.get("post_id"))
+    if not vid:
+        vid = post_id or _as_str(reel_node.get("id"))
+    if not vid:
+        logger.debug("Skipping reel node without video/post id")
+        return None
+
+    owner_id, owner_name = _extract_story_owner(reel_node, roots)
+    if not owner_id and isinstance(media_node.get("owner"), dict):
+        owner_id = _as_str(media_node["owner"].get("id"))
+
+    prog_urls: list[str] = []
+    for vn in video_nodes:
+        for u in _extract_progressive_urls(vn):
+            if u not in prog_urls:
+                prog_urls.append(u)
+
+    permalink = _as_str(media_node.get("permalink_url") or media_node.get("shareable_url"))
+    if not permalink:
+        for chunk in extra_chunks:
+            data = chunk.get("data")
+            if isinstance(data, dict) and data.get("url"):
+                permalink = _as_str(data.get("url"))
+                break
+
+    thumb = (
+        _extract_uri((media_node.get("preferred_thumbnail") or {}).get("image"))
+        or _extract_uri(media_node.get("thumbnailImage"))
+        or _extract_uri(media_node.get("image"))
+    )
+
+    view_text = _as_str(media_node.get("play_count_reduced"))
+    view_count = _as_int(media_node.get("play_count") or media_node.get("video_view_count")) or parse_compact_count(
+        view_text
+    )
+
+    reaction_count: int | None = None
+    comment_count: int | None = None
+    share_count: int | None = None
+    share_text: str | None = None
+
+    for d in iter_dicts(roots):
+        if reaction_count is None:
+            for key in ("unified_reactors", "likers", "reaction_count"):
+                val = d.get(key)
+                if isinstance(val, dict) and "count" in val:
+                    reaction_count = _as_int(val.get("count"))
+                    break
+        if comment_count is None and "total_comment_count" in d:
+            comment_count = _as_int(d.get("total_comment_count"))
+        if share_text is None and d.get("share_count_reduced") is not None:
+            share_text = _as_str(d.get("share_count_reduced"))
+            share_count = share_count if share_count is not None else parse_compact_count(share_text)
+        if share_count is None and isinstance(d.get("share_count"), dict):
+            share_count = _as_int(d["share_count"].get("count"))
+
+    created_at = to_utc_datetime(reel_node.get("creation_time") or media_node.get("created_time"))
+    text = _extract_story_message(roots)
+
+    return Video(
+        id=vid,
+        post_id=post_id,
+        is_reel=True,
+        owner_id=owner_id,
+        owner_name=owner_name,
+        permalink=permalink,
+        text=text,
+        created_at=created_at,
+        progressive_url=prog_urls[0] if prog_urls else None,
+        progressive_urls=prog_urls,
+        thumbnail_url=thumb,
+        duration_ms=_as_int(media_node.get("playable_duration_in_ms")),
+        duration_seconds=_as_float(media_node.get("length_in_second")),
+        view_count=view_count,
+        view_count_text=view_text,
+        reaction_count=reaction_count,
+        comment_count=comment_count,
+        share_count=share_count,
+        share_count_text=share_text,
+    )
+
+
+def parse_photos_page(payload: PayloadInput) -> tuple[list[Photo], PageInfo]:
+    """Parse Photos grid and tile payloads into (list[Photo], PageInfo)."""
+    objs = _ensure_objects(payload)
+    page_info = extract_page_info(objs, prefer_keys=("pageItems", "profile_tile_sections"))
+    photos_by_id: dict[str, Photo] = {}
+
+    default_owner_id: str | None = None
+    for node in find_nodes(objs, typename="User"):
+        if node.get("id") and ("timeline_nav_app_sections" in node or "profile_tile_sections" in node):
+            default_owner_id = _as_str(node.get("id"))
+            break
+
+    for wrapper in find_nodes(
+        objs,
+        predicate=lambda d: isinstance(d.get("node"), dict) and d["node"].get("__typename") == "Photo",
+    ):
+        inner = wrapper["node"]
+        photo = _photo_from_nodes(inner, wrapper=wrapper, default_owner_id=default_owner_id)
+        if photo is not None:
+            existing = photos_by_id.get(photo.id)
+            photos_by_id[photo.id] = photo if existing is None else _merge_models(existing, photo)
+
+    for photo_node in find_nodes(objs, typename="Photo"):
+        photo = _photo_from_nodes(photo_node, wrapper=None, default_owner_id=default_owner_id)
+        if photo is not None and photo.id not in photos_by_id:
+            photos_by_id[photo.id] = photo
+
+    return list(photos_by_id.values()), page_info
+
+
+def _photo_from_nodes(
+    photo_node: dict[str, Any],
+    *,
+    wrapper: dict[str, Any] | None,
+    default_owner_id: str | None,
+) -> Photo | None:
+    raw_id = _as_str(photo_node.get("id"))
+    if not raw_id:
+        logger.debug("Skipping Photo node without id")
+        return None
+
+    viewer_img = photo_node.get("viewer_image")
+    photo_img = photo_node.get("photo_image")
+    thumb_img = (wrapper or {}).get("image") or photo_node.get("image")
+
+    full_obj = viewer_img if isinstance(viewer_img, dict) else (photo_img if isinstance(photo_img, dict) else None)
+    image_url = _extract_uri(full_obj) or _extract_uri(thumb_img)
+    thumbnail_url = _extract_uri(thumb_img)
+
+    if not image_url:
+        logger.debug("Skipping Photo %s without image URL", raw_id)
+        return None
+
+    dims = full_obj if isinstance(full_obj, dict) else (thumb_img if isinstance(thumb_img, dict) else {})
+    owner_obj = photo_node.get("owner") if isinstance(photo_node.get("owner"), dict) else {}
+
+    return Photo(
+        id=raw_id,
+        owner_id=_as_str(owner_obj.get("id")) or default_owner_id,
+        permalink=_as_str((wrapper or {}).get("url") or photo_node.get("url")),
+        image_url=image_url,
+        thumbnail_url=thumbnail_url,
+        width=_as_int(dims.get("width")),
+        height=_as_int(dims.get("height")),
+        accessibility_caption=_as_str(photo_node.get("accessibility_caption")),
+        created_at=to_utc_datetime(photo_node.get("created_time")),
+    )
+
+
+def _merge_posts(base: Post, incoming: Post) -> Post:
+    """Merge non-empty Post fields while preserving list items without duplicates."""
+    merged_images = list(dict.fromkeys([*base.image_urls, *incoming.image_urls]))
+    merged_videos = list(dict.fromkeys([*base.video_urls, *incoming.video_urls]))
+    seen_media = {(m.media_type, m.id) for m in base.media}
+    merged_media = list(base.media)
+    for asset in incoming.media:
+        if (asset.media_type, asset.id) not in seen_media:
+            seen_media.add((asset.media_type, asset.id))
+            merged_media.append(asset)
+    merged = _merge_models(base, incoming)
+    merged.image_urls = merged_images
+    merged.video_urls = merged_videos
+    merged.media = merged_media
+    return merged
+
+
+def _merge_models(base: Any, incoming: Any) -> Any:
+    """Fill None/empty fields on base from incoming without discarding existing values."""
+    updates: dict[str, Any] = {}
+    for field_name in type(base).model_fields:
+        cur = getattr(base, field_name)
+        nxt = getattr(incoming, field_name)
+        if cur is None and nxt is not None:
+            updates[field_name] = nxt
+        elif isinstance(cur, list) and not cur and isinstance(nxt, list) and nxt:
+            updates[field_name] = nxt
+    return base.model_copy(update=updates) if updates else base
