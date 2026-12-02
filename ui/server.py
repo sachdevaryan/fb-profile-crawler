@@ -71,6 +71,12 @@ def create_server(
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                return
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return None
 
