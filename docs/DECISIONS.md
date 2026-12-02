@@ -93,6 +93,15 @@
 
 ---
 
+## Decision: Persistent SQLite daily budget & consecutive-block batch circuit breaker
+
+- **Date**: 2026-12-02 (Gate 4)
+- **Context**: Sequential multi-profile batch crawls running across restarts (`--resume` / `run_batch.ps1`) need strict safety bounds so restarts neither reset daily network action caps nor continue hitting Facebook repeatedly after consecutive account checkpoints/blocks.
+- **Decision**: Persist daily UTC network action counts (`daily_usage`) and last completed profile timestamps in SQLite `CheckpointStore`, refuse startup or abort mid-batch with exit code `2` once `daily_action_budget` is exhausted, enforce a consecutive-block circuit breaker (`circuit_breaker_consecutive_blocks = 2`, resetting on any succeeding profile) that writes `output/_batch_summary.json` and skips remaining URLs cleanly, provide pre-flight runtime & budget estimation (`scripts/estimate_runtime.py`), and orchestrate sequential runs + post-crawl checks through `scripts/run_batch.ps1`.
+- **Why**: SQLite-backed daily budgets prevent restart evasion, consecutive-only breaking tolerates one isolated private/blocked target while halting systemic blocks immediately, and pre-flight estimation catches day-budget overruns before opening Chrome.
+
+---
+
 ## Decision Template
 
 ### Title

@@ -80,6 +80,8 @@ class TokenBucketRateLimiter:
         max_actions_per_minute: int = 18,
         per_profile_cooldown_seconds: float = 45.0,
         daily_budget: int = 2500,
+        initial_actions_today: int = 0,
+        on_action_callback: Callable[[int], Any] | None = None,
         now_fn: NowFn = time.monotonic,
         sleep_fn: SleepFn = asyncio.sleep,
     ) -> None:
@@ -95,12 +97,13 @@ class TokenBucketRateLimiter:
         self.daily_budget = daily_budget
         self._now = now_fn
         self._sleep = sleep_fn
+        self._on_action = on_action_callback
 
         self._capacity = float(max_actions_per_minute)
         self._refill_per_sec = float(max_actions_per_minute) / 60.0
         self._tokens = float(max_actions_per_minute)
         self._last_refill = self._now()
-        self._actions_today = 0
+        self._actions_today = max(0, int(initial_actions_today))
         self._last_profile_finished_at: float | None = None
         self._last_profile_id: str | None = None
 
@@ -109,6 +112,8 @@ class TokenBucketRateLimiter:
         cls,
         limits: LimitsConfig,
         *,
+        initial_actions_today: int = 0,
+        on_action_callback: Callable[[int], Any] | None = None,
         now_fn: NowFn = time.monotonic,
         sleep_fn: SleepFn = asyncio.sleep,
     ) -> TokenBucketRateLimiter:
@@ -117,6 +122,8 @@ class TokenBucketRateLimiter:
             max_actions_per_minute=limits.max_actions_per_minute,
             per_profile_cooldown_seconds=limits.per_profile_cooldown_seconds,
             daily_budget=limits.daily_action_budget,
+            initial_actions_today=initial_actions_today,
+            on_action_callback=on_action_callback,
             now_fn=now_fn,
             sleep_fn=sleep_fn,
         )
@@ -147,6 +154,8 @@ class TokenBucketRateLimiter:
         if self._tokens >= float(cost):
             self._tokens -= float(cost)
             self._actions_today += cost
+            if self._on_action is not None:
+                self._on_action(cost)
             return True
         return False
 
@@ -170,6 +179,8 @@ class TokenBucketRateLimiter:
 
         self._tokens = max(0.0, self._tokens - float(cost))
         self._actions_today += cost
+        if self._on_action is not None:
+            self._on_action(cost)
         return waited
 
     def mark_profile_finished(self, profile_id: str) -> None:

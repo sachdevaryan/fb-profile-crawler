@@ -7,7 +7,9 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from crawler.downloader import MediaDownloader
 from crawler.humanize import (
     CooldownFloorError,
     Humanizer,
+    RateLimitBudgetExceeded,
     TokenBucketRateLimiter,
     enforce_cooldown_guard,
     sample_cooldown,
@@ -534,7 +537,7 @@ async def crawl_profile(
             )
             raise
 
-    return _write_summary(
+    summary_obj = _write_summary(
         profile_dir=profile_dir,
         target=target,
         header_res=header_res,
@@ -544,6 +547,13 @@ async def crawl_profile(
         skip_media=skip_media,
         checkpoint=checkpoint,
     )
+    checkpoint.upsert_profile(
+        profile_id,
+        url=target.canonical_url,
+        name=header_res.profile.name,
+        status="done",
+    )
+    return summary_obj
 
 
 async def run_crawl(
@@ -555,6 +565,7 @@ async def run_crawl(
     repair: bool = False,
     repair_media: bool = False,
     skip_media: bool = False,
+    allow_fast: bool = False,
     sections: Sequence[str] | None = None,
     session: Any | None = None,
     checkpoint: CheckpointStore | None = None,
@@ -564,13 +575,41 @@ async def run_crawl(
     end_confirm_scrolls: int | None = None,
     wait_timeout: float = 4.0,
     sleep_fn: Any = asyncio.sleep,
+    clock_fn: Any = time.time,
 ) -> tuple[int, list[dict[str, Any]]]:
-    """Orchestrate sequential crawling over one or more URLs with pacing and checkpointing."""
+    """Orchestrate sequential crawling over one or more URLs with pacing, budget, and circuit breaker."""
     own_checkpoint = checkpoint is None
     store = checkpoint or CheckpointStore(Path(cfg.paths.checkpoint_db))
+    prior_actions = store.get_daily_actions()
+    if prior_actions >= cfg.limits.daily_action_budget:
+        logger.error(
+            "[BUDGET] Daily action budget exhausted (%d/%d); refusing to start.",
+            prior_actions,
+            cfg.limits.daily_action_budget,
+        )
+        print(
+            f"[BUDGET] Daily action budget exhausted ({prior_actions}/{cfg.limits.daily_action_budget}); aborting.",
+            file=sys.stderr,
+        )
+        _write_batch_summary(
+            output_root=Path(cfg.paths.output_dir),
+            results=[{"url": u, "status": "skipped_budget"} for u in urls],
+            circuit_breaker_tripped=False,
+            daily_actions_used=prior_actions,
+            daily_action_budget=cfg.limits.daily_action_budget,
+        )
+        if own_checkpoint:
+            store.close()
+        return 2, []
+
     hum = humanizer or Humanizer(
         pacing=cfg.pacing,
-        rate_limiter=TokenBucketRateLimiter.from_config(cfg.limits, sleep_fn=sleep_fn),
+        rate_limiter=TokenBucketRateLimiter.from_config(
+            cfg.limits,
+            initial_actions_today=prior_actions,
+            on_action_callback=lambda c: store.add_daily_actions(c),
+            sleep_fn=sleep_fn,
+        ),
         sleep_fn=sleep_fn,
     )
     own_downloader = (not skip_media) and downloader is None
@@ -592,11 +631,13 @@ async def run_crawl(
                 repair=repair,
                 repair_media=repair_media,
                 skip_media=skip_media,
+                allow_fast=allow_fast,
                 sections=sections,
                 downloader=dl,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
             )
             return exit_code, summaries
 
@@ -612,11 +653,13 @@ async def run_crawl(
                 repair=repair,
                 repair_media=repair_media,
                 skip_media=skip_media,
+                allow_fast=allow_fast,
                 sections=sections,
                 downloader=dl,
                 end_confirm_scrolls=end_confirm_scrolls,
                 wait_timeout=wait_timeout,
                 sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
             )
             return exit_code, summaries
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -661,6 +704,37 @@ def _load_existing_header_result(target: ProfileTarget, output_root: Path) -> He
     return None
 
 
+def _write_batch_summary(
+    *,
+    output_root: Path,
+    results: list[dict[str, Any]],
+    circuit_breaker_tripped: bool,
+    daily_actions_used: int,
+    daily_action_budget: int,
+) -> dict[str, Any]:
+    """Persist batch-level run status, circuit breaker state, and budget consumption."""
+    output_root.mkdir(parents=True, exist_ok=True)
+    completed = sum(1 for r in results if r.get("status") == "ok")
+    blocked = sum(1 for r in results if r.get("status") == "blocked")
+    interrupted = sum(1 for r in results if r.get("status") == "interrupted")
+    payload: dict[str, Any] = {
+        "generated_at": datetime.now(tz=timezone.utc).isoformat(),
+        "total_urls": len(results),
+        "completed": completed,
+        "blocked": blocked,
+        "interrupted": interrupted,
+        "circuit_breaker_tripped": circuit_breaker_tripped,
+        "daily_actions_used": daily_actions_used,
+        "daily_action_budget": daily_action_budget,
+        "results": results,
+    }
+    (output_root / "_batch_summary.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return payload
+
+
 async def _run_urls_in_session(
     *,
     urls: list[str],
@@ -673,14 +747,48 @@ async def _run_urls_in_session(
     repair: bool,
     repair_media: bool,
     skip_media: bool,
+    allow_fast: bool,
     sections: Sequence[str] | None,
     downloader: MediaDownloader | None,
     end_confirm_scrolls: int | None,
     wait_timeout: float,
     sleep_fn: Any,
+    clock_fn: Any,
 ) -> tuple[int, list[dict[str, Any]]]:
     summaries: list[dict[str, Any]] = []
+    batch_results: list[dict[str, Any]] = []
+    consecutive_blocks = 0
+    any_blocked = False
+    circuit_breaker_tripped = False
+    output_root = Path(cfg.paths.output_dir)
+
+    if urls and not allow_fast and cfg.limits.per_profile_cooldown_seconds > 0:
+        last_done = checkpoint.get_last_profile_finished_epoch()
+        if last_done is not None:
+            elapsed = max(0.0, float(clock_fn()) - last_done)
+            remaining = cfg.limits.per_profile_cooldown_seconds - elapsed
+            if remaining > 0:
+                logger.info("Respecting persisted inter-profile cooldown: %.1fs remaining", remaining)
+                await sleep_fn(remaining)
+
     for idx, url in enumerate(urls):
+        used_now = checkpoint.get_daily_actions()
+        if used_now >= cfg.limits.daily_action_budget:
+            logger.error("[BUDGET] Daily action budget exhausted mid-batch (%d/%d).", used_now, cfg.limits.daily_action_budget)
+            print(
+                f"[BUDGET] Daily action budget exhausted ({used_now}/{cfg.limits.daily_action_budget}); stopping batch.",
+                file=sys.stderr,
+            )
+            batch_results.extend({"url": u, "status": "skipped_budget"} for u in urls[idx:])
+            _write_batch_summary(
+                output_root=output_root,
+                results=batch_results,
+                circuit_breaker_tripped=circuit_breaker_tripped,
+                daily_actions_used=used_now,
+                daily_action_budget=cfg.limits.daily_action_budget,
+            )
+            return 2, summaries
+
         try:
             summary = await crawl_profile(
                 url,
@@ -700,17 +808,72 @@ async def _run_urls_in_session(
                 sleep_fn=sleep_fn,
             )
             summaries.append(summary)
-        except CrawlBlocked as exc:
-            logger.error("Crawl blocked (%s) on %s: %s", exc.state.value, url, exc)
-            print(
-                f"[BLOCKED] {exc.state.value} on {url}: checkpoint saved, aborting cleanly.",
-                file=sys.stderr,
+            consecutive_blocks = 0
+            batch_results.append(
+                {
+                    "url": url,
+                    "status": "ok",
+                    "profile_id": summary.get("profile_id"),
+                    "counts": summary.get("counts"),
+                    "stop_reasons": summary.get("stop_reasons"),
+                }
+            )
+        except RateLimitBudgetExceeded as exc:
+            checkpoint.flush()
+            logger.error("[BUDGET] %s on %s", exc, url)
+            print(f"[BUDGET] {exc}; stopping batch cleanly.", file=sys.stderr)
+            batch_results.append({"url": url, "status": "budget_exhausted", "reason": str(exc)})
+            batch_results.extend({"url": u, "status": "skipped_budget"} for u in urls[idx + 1 :])
+            _write_batch_summary(
+                output_root=output_root,
+                results=batch_results,
+                circuit_breaker_tripped=circuit_breaker_tripped,
+                daily_actions_used=checkpoint.get_daily_actions(),
+                daily_action_budget=cfg.limits.daily_action_budget,
             )
             return 2, summaries
+        except CrawlBlocked as exc:
+            consecutive_blocks += 1
+            any_blocked = True
+            logger.error("Crawl blocked (%s) on %s: %s", exc.state.value, url, exc)
+            print(
+                f"[BLOCKED] {exc.state.value} on {url}: checkpoint saved ({consecutive_blocks}/{cfg.limits.circuit_breaker_consecutive_blocks}).",
+                file=sys.stderr,
+            )
+            batch_results.append({"url": url, "status": "blocked", "reason": exc.state.value})
+            if consecutive_blocks >= cfg.limits.circuit_breaker_consecutive_blocks:
+                circuit_breaker_tripped = True
+                logger.error(
+                    "[CIRCUIT BREAKER] Tripped after %d consecutive blocked profiles; aborting remaining %d URLs.",
+                    consecutive_blocks,
+                    max(0, len(urls) - idx - 1),
+                )
+                print(
+                    f"[CIRCUIT BREAKER] Tripped after {consecutive_blocks} consecutive blocked profiles; aborting batch.",
+                    file=sys.stderr,
+                )
+                batch_results.extend({"url": u, "status": "skipped_circuit_breaker"} for u in urls[idx + 1 :])
+                _write_batch_summary(
+                    output_root=output_root,
+                    results=batch_results,
+                    circuit_breaker_tripped=True,
+                    daily_actions_used=checkpoint.get_daily_actions(),
+                    daily_action_budget=cfg.limits.daily_action_budget,
+                )
+                return 2, summaries
         except (KeyboardInterrupt, asyncio.CancelledError):
             checkpoint.flush()
             logger.warning("Crawl interrupted on %s; checkpoint flushed.", url)
             print("[INTERRUPTED] Checkpoint flushed; exiting cleanly.", file=sys.stderr)
+            batch_results.append({"url": url, "status": "interrupted"})
+            batch_results.extend({"url": u, "status": "skipped_interrupted"} for u in urls[idx + 1 :])
+            _write_batch_summary(
+                output_root=output_root,
+                results=batch_results,
+                circuit_breaker_tripped=circuit_breaker_tripped,
+                daily_actions_used=checkpoint.get_daily_actions(),
+                daily_action_budget=cfg.limits.daily_action_budget,
+            )
             return 130, summaries
 
         if idx < len(urls) - 1:
@@ -718,7 +881,14 @@ async def _run_urls_in_session(
             logger.info("Inter-profile cooldown: %.1fs", delay)
             await sleep_fn(delay)
 
-    return 0, summaries
+    _write_batch_summary(
+        output_root=output_root,
+        results=batch_results,
+        circuit_breaker_tripped=circuit_breaker_tripped,
+        daily_actions_used=checkpoint.get_daily_actions(),
+        daily_action_budget=cfg.limits.daily_action_budget,
+    )
+    return (2 if any_blocked else 0), summaries
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -773,6 +943,7 @@ def main(argv: list[str] | None = None) -> int:
                 repair=args.repair,
                 repair_media=args.repair_media,
                 skip_media=args.skip_media,
+                allow_fast=args.allow_fast,
                 sections=selected_sections,
             )
         )

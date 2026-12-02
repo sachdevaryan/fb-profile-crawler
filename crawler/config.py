@@ -80,6 +80,7 @@ class LimitsConfig(BaseModel):
     end_confirm_reload: Literal["auto", "always", "never"] = "auto"
     end_confirm_reload_max_items: int = Field(default=200, ge=0)
     media_concurrency: int = Field(default=3, ge=1)
+    circuit_breaker_consecutive_blocks: int = Field(default=2, ge=1)
 
 
 class PathsConfig(BaseModel):

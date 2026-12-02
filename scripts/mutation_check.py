@@ -333,6 +333,20 @@ MUTATIONS: tuple[MutationCase, ...] = (
         new_text="download_batch_fn=None,",
         test_files=("tests/test_sections_b2b.py",),
     ),
+    MutationCase(
+        name="Batch circuit breaker ignores consecutive blocks threshold",
+        rel_path="crawler/main.py",
+        old_text="if consecutive_blocks >= cfg.limits.circuit_breaker_consecutive_blocks:",
+        new_text="if False and consecutive_blocks >= cfg.limits.circuit_breaker_consecutive_blocks:",
+        test_files=("tests/test_batch_orchestration.py",),
+    ),
+    MutationCase(
+        name="CheckpointStore.get_daily_actions ignores persisted budget usage",
+        rel_path="crawler/checkpoint.py",
+        old_text='        return int(row["actions_used"]) if row is not None else 0',
+        new_text="        return 0",
+        test_files=("tests/test_batch_orchestration.py",),
+    ),
 )
 
 
@@ -364,7 +378,10 @@ def _run_mutation(case: MutationCase) -> tuple[str, int, str]:
         target_file.write_text(mutated, encoding="utf-8")
 
         cmd = [sys.executable, "-m", "pytest", "-x", "-q", "--assert=plain", "--tb=short", *case.test_files]
-        proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, timeout=45)
+        except subprocess.TimeoutExpired:
+            return "error", 2, "Mutation test timed out after 45s"
         combined = (proc.stdout + "\n" + proc.stderr).strip()
         summary_line = combined.splitlines()[-1] if combined else ""
         if proc.returncode == 1 and "AssertionError" in combined:

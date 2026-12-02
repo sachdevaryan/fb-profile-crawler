@@ -171,6 +171,15 @@ class CheckpointStore:
                 if col_name not in existing_cols:
                     self._conn.execute(f"ALTER TABLE media ADD COLUMN {col_name} {col_def};")
             self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    day_utc TEXT PRIMARY KEY,
+                    actions_used INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_items_lookup ON items (profile_id, item_type, fb_id);"
             )
 
@@ -466,6 +475,47 @@ class CheckpointStore:
                 "DELETE FROM media WHERE profile_id = ? AND item_id = ? AND status = 'expired';",
                 (profile_id, item_id),
             )
+
+    def get_daily_actions(self, day_utc: str | None = None) -> int:
+        """Return total network actions recorded for a UTC calendar day (defaults to today)."""
+        day_key = day_utc or datetime.now(tz=timezone.utc).date().isoformat()
+        row = self._conn.execute(
+            "SELECT actions_used FROM daily_usage WHERE day_utc = ?;",
+            (day_key,),
+        ).fetchone()
+        return int(row["actions_used"]) if row is not None else 0
+
+    def add_daily_actions(self, delta: int = 1, *, day_utc: str | None = None) -> int:
+        """Atomically increment recorded network actions for today (UTC) and return the new total."""
+        if delta <= 0:
+            return self.get_daily_actions(day_utc)
+        day_key = day_utc or datetime.now(tz=timezone.utc).date().isoformat()
+        now = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO daily_usage (day_utc, actions_used, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(day_utc) DO UPDATE SET
+                    actions_used = daily_usage.actions_used + excluded.actions_used,
+                    updated_at = excluded.updated_at;
+                """,
+                (day_key, int(delta), now),
+            )
+        return self.get_daily_actions(day_key)
+
+    def get_last_profile_finished_epoch(self) -> float | None:
+        """Return UTC epoch seconds when the most recent profile completed, if any."""
+        row = self._conn.execute(
+            "SELECT MAX(updated_at) AS last_ts FROM profiles WHERE status = 'done';"
+        ).fetchone()
+        raw = row["last_ts"] if row is not None else None
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(str(raw)).timestamp()
+        except ValueError:
+            return None
 
     def get_media_record(self, profile_id: str, url: str) -> dict[str, Any] | None:
         """Return the checkpointed media row for (profile_id, url) if present."""
