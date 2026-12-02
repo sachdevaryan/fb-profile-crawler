@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FB Profile Crawler — Studio</title>
+  <style>
+    :root {
+      --bg: #080c14;
+      --panel: #0f1624;
+      --panel-2: #151e30;
+      --border: #222f47;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.14);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.14);
+      --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, rgba(59,130,246,0.08), transparent 40%), var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    a { color: #7cb3ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Top Nav */
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 12px 24px;
+      background: rgba(8, 12, 20, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--accent); box-shadow: 0 0 12px var(--accent);
+    }
+    .tabs { display: flex; gap: 6px; background: var(--panel); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: 0; padding: 7px 14px;
+      border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer; transition: 0.15s;
+    }
+    .tab-btn.active { background: var(--accent); color: #fff; }
+    .status-strip { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 12px;
+      border: 1px solid var(--border); background: var(--panel);
+    }
+    .pill.running { color: #60a5fa; border-color: rgba(59,130,246,0.4); background: var(--accent-soft); }
+    .pill.completed { color: var(--ok); border-color: rgba(16,185,129,0.4); background: var(--ok-soft); }
+    .pill.stopped { color: var(--warn); border-color: rgba(245,158,11,0.4); background: var(--warn-soft); }
+    .pill.error { color: var(--err); border-color: rgba(239,68,68,0.4); background: var(--err-soft); }
+
+    .container { max-width: 1420px; margin: 0 auto; padding: 20px 24px 48px; }
+    .view { display: none; }
+    .view.active { display: block; }
+
+    /* Cards & Controls */
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+    .card-title { font-size: 14px; font-weight: 700; margin: 0 0 12px; display: flex; align-items: center; justify-content: space-between; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .launcher-grid { display: grid; grid-template-columns: 420px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 980px) { .launcher-grid { grid-template-columns: 1fr; } }
+
+    textarea, input[type="number"], input[type="text"], select {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 9px; padding: 10px 12px; font-family: inherit; font-size: 13px;
+      outline: none; transition: border-color 0.15s;
+    }
+    textarea { font-family: var(--mono); font-size: 12px; resize: vertical; min-height: 150px; }
+    textarea:focus, input:focus, select:focus { border-color: var(--accent); }
+
+    .chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 14px; }
+    .chip {
+      padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--muted); font-size: 12px; font-weight: 600;
+      cursor: pointer; user-select: none; transition: 0.15s;
+    }
+    .chip.on { background: var(--accent-soft); color: #93c5fd; border-color: rgba(59,130,246,0.5); }
+
+    .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+    .toggle-row { display: flex; gap: 16px; margin: 8px 0 16px; font-size: 13px; color: var(--muted); }
+    .toggle-row label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: var(--text); }
+
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+      padding: 9px 15px; border-radius: 9px; font-size: 13px; font-weight: 600; cursor: pointer;
+      transition: 0.15s; display: inline-flex; align-items: center; gap: 7px;
+    }
+    .btn:hover:not(:disabled) { border-color: #3b4f74; background: #1b273d; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: #2563eb; }
+    .btn.danger { background: var(--err-soft); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .estimate-box {
+      margin-top: 12px; padding: 10px 12px; border-radius: 9px;
+      background: var(--bg); border: 1px solid var(--border); font-size: 12px; display: none;
+    }
+    .estimate-box.show { display: block; }
+
+    /* Beautiful Structured Log Viewer */
+    .log-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+    .log-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+    .log-viewport {
+      background: #060910; border: 1px solid var(--border); border-radius: 10px;
+      height: 540px; overflow-y: auto; padding: 10px; font-family: var(--mono); font-size: 12px;
+    }
+    .log-line {
+      display: grid; grid-template-columns: 76px 58px 1fr; gap: 10px; align-items: start;
+      padding: 5px 8px; border-radius: 6px; border-bottom: 1px solid rgba(34,47,71,0.35);
+    }
+    .log-line:hover { background: rgba(255,255,255,0.03); }
+    .log-ts { color: #5b6b86; font-size: 11px; }
+    .lvl {
+      font-size: 10px; font-weight: 700; text-align: center; padding: 2px 6px;
+      border-radius: 5px; letter-spacing: 0.04em;
+    }
+    .lvl.INFO { background: rgba(59,130,246,0.14); color: #93c5fd; }
+    .lvl.WARNING { background: var(--warn-soft); color: #fcd34d; }
+    .lvl.ERROR, .lvl.CRITICAL { background: var(--err-soft); color: #fca5a5; }
+    .log-msg { word-break: break-word; color: #dbe4f3; }
+    .ctx-badge {
+      display: inline-block; padding: 1px 6px; margin-right: 6px; border-radius: 4px;
+      background: #1b263b; color: #7dd3fc; font-size: 11px;
+    }
+    .mod-tag { color: #64748b; margin-right: 6px; font-size: 11px; }
+    .hl-ok { color: #34d399; font-weight: 600; }
+    .hl-warn { color: #fbbf24; font-weight: 600; }
+
+    /* Stats Dashboard */
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+    }
+    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+    .dash-split { display: grid; grid-template-columns: 320px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 980px) { .dash-split { grid-template-columns: 1fr; } }
+
+    .profile-list { display: flex; flex-direction: column; gap: 10px; }
+    .p-card {
+      display: flex; gap: 12px; align-items: center; padding: 12px; border-radius: 12px;
+      background: var(--panel); border: 1px solid var(--border); cursor: pointer; transition: 0.15s;
+    }
+    .p-card:hover { border-color: #3a527a; background: var(--panel-2); }
+    .p-card.selected { border-color: var(--accent); background: rgba(59,130,246,0.09); }
+    .avatar {
+      width: 46px; height: 46px; border-radius: 50%; object-fit: cover;
+      background: var(--panel-2); border: 1px solid var(--border); flex-shrink: 0;
+    }
+    .mini-stats { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
+    .mini-tag { font-size: 11px; padding: 2px 6px; border-radius: 5px; background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
+
+    .hero {
+      border-radius: 14px; overflow: hidden; border: 1px solid var(--border); background: var(--panel); margin-bottom: 16px;
+    }
+    .cover { width: 100%; height: 150px; object-fit: cover; background: linear-gradient(120deg, #162238, #0f172a); display: block; }
+    .hero-body { padding: 16px 20px; display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+    .hero-avatar { width: 68px; height: 68px; border-radius: 50%; border: 3px solid var(--panel); margin-top: -36px; object-fit: cover; background: var(--panel-2); }
+
+    .fill-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .bar-wrap { margin-top: 6px; }
+    .bar-label { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .bar-bg { height: 6px; border-radius: 999px; background: var(--bg); overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--ok); border-radius: 999px; }
+    .bar-fill.warn { background: var(--warn); }
+
+    .items-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
+    .item-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .item-media { width: 100%; max-height: 240px; object-fit: cover; background: #05070c; }
+    .item-body { padding: 12px 14px; font-size: 13px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+    .item-text { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; color: #dbe4f3; }
+    .metrics-row { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--muted); margin-top: auto; }
+    .gap-alert {
+      padding: 10px 14px; border-radius: 10px; background: var(--warn-soft);
+      border: 1px solid rgba(245,158,11,0.35); color: #fde68a; font-size: 12px; margin-bottom: 14px;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>FB Profile Crawler</span>
+      <span class="muted">127.0.0.1</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab-btn active" data-view="launcher">Launcher & Live Logs</button>
+      <button class="tab-btn" data-view="dashboard">Profiles & Stats</button>
+    </nav>
+    <div class="status-strip">
+      <span id="runner-pill" class="pill">IDLE</span>
+      <span id="budget-pill" class="pill">Budget: —</span>
+      <button class="btn" id="refresh-btn" style="padding:5px 10px;font-size:12px;">Refresh</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- VIEW 1: LAUNCHER & LIVE LOGS -->
+    <section id="view-launcher" class="view active">
+      <div class="launcher-grid">
+        <div class="card">
+          <div class="card-title">
+            <span>Target URLs</span>
+            <button class="btn" id="load-urls-btn" style="padding:4px 10px;font-size:12px;">Load urls.txt</button>
+          </div>
+          <textarea id="urls-input" placeholder="Paste one or multiple Facebook URLs (one per line)&#10;https://www.facebook.com/TinyTrouble3/&#10;https://www.facebook.com/profile.php?id=61596767847159"></textarea>
+          <div style="display:flex;justify-content:space-between;margin-top:6px;">
+            <span id="url-count" class="muted">0 URLs</span>
+            <span class="muted">Supports profiles, profile.php?id=, /reel/</span>
+          </div>
+
+          <div style="margin-top:14px;">
+            <span class="muted" style="font-weight:600;">Sections</span>
+            <div class="chip-row" id="section-chips">
+              <span class="chip on" data-sec="about">about</span>
+              <span class="chip on" data-sec="posts">posts</span>
+              <span class="chip on" data-sec="reels">reels</span>
+              <span class="chip on" data-sec="videos">videos</span>
+              <span class="chip on" data-sec="photos">photos</span>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div>
+              <label class="muted">Max items / section</label>
+              <input id="max-items" type="number" min="0" placeholder="Unlimited (0)" />
+            </div>
+            <div>
+              <label class="muted">Mode</label>
+              <select id="crawl-mode">
+                <option value="normal">Normal Crawl</option>
+                <option value="repair">Repair Reels Counts</option>
+                <option value="repair_media">Repair Expired Media</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <label><input type="checkbox" id="opt-resume" checked /> Resume checkpoints</label>
+            <label><input type="checkbox" id="opt-skip-media" /> Skip media</label>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn primary" id="start-btn">Start Crawl</button>
+            <button class="btn danger" id="stop-btn" disabled>Stop (Flush)</button>
+            <button class="btn" id="estimate-btn">Estimate</button>
+          </div>
+
+          <div id="estimate-box" class="estimate-box"></div>
+          <div id="launch-error" class="muted" style="color:#fca5a5;margin-top:8px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="log-toolbar">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <strong style="font-size:14px;">Live Crawl Logs</strong>
+              <span id="active-context" class="muted">Waiting to start</span>
+            </div>
+            <div class="log-filters">
+              <button class="chip on" data-lvl="ALL">ALL</button>
+              <button class="chip" data-lvl="INFO">INFO</button>
+              <button class="chip" data-lvl="WARNING">WARN</button>
+              <button class="chip" data-lvl="ERROR">ERROR</button>
+              <input id="log-search" type="text" placeholder="Filter logs..." style="width:150px;padding:4px 8px;font-size:12px;" />
+              <button class="btn" id="clear-logs-btn" style="padding:4px 10px;font-size:12px;">Clear</button>
+            </div>
+          </div>
+          <div id="log-viewport" class="log-viewport"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: PROFILES & STATS DASHBOARD -->
+    <section id="view-dashboard" class="view">
+      <div class="kpi-grid" id="kpi-grid"></div>
+      <div class="dash-split">
+        <div>
+          <div class="card-title" style="margin-bottom:10px;">
+            <span>Crawled Profiles</span>
+            <span id="profiles-count-lbl" class="muted"></span>
+          </div>
+          <div class="profile-list" id="profile-list"></div>
+        </div>
+        <div id="profile-detail">
+          <div class="card muted">Select a crawled profile on the left to inspect its stats, fill rates, About sections, and media.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      logs: [],
+      lvlFilter: 'ALL',
+      searchFilter: '',
+      overview: null,
+      selectedProfile: null,
+      activeSectionTab: 'posts',
+      itemSearch: '',
+      runnerStatus: 'idle',
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    // Tab switching
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
+        btn.classList.add('active');
+        $('view-' + btn.dataset.view).classList.add('active');
+        if (btn.dataset.view === 'dashboard') refreshOverview();
+      });
+    });
+
+    // Section chips
+    document.querySelectorAll('#section-chips .chip').forEach((ch) => {
+      ch.addEventListener('click', () => ch.classList.toggle('on'));
+    });
+
+    const getSelectedSections = () => {
+      const secs = [...document.querySelectorAll('#section-chips .chip.on')].map((el) => el.dataset.sec);
+      return secs.length ? secs.join(',') : 'all';
+    };
+
+    const parseUrlLines = () =>
+      $('urls-input').value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#'));
+
+    $('urls-input').addEventListener('input', () => {
+      const n = parseUrlLines().length;
+      $('url-count').textContent = `${n} URL${n === 1 ? '' : 's'}`;
+    });
+
+    $('load-urls-btn').addEventListener('click', async () => {
+      const res = await fetch('/api/urls');
+      const data = await res.json();
+      $('urls-input').value = (data.urls || []).join('\n');
+      $('urls-input').dispatchEvent(new Event('input'));
+    });
+
+    $('estimate-btn').addEventListener('click', async () => {
+      const box = $('estimate-box');
+      const res = await fetch('/api/estimate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls_text: $('urls-input').value,
+          sections: getSelectedSections(),
+          max_items: $('max-items').value || null,
+          skip_media: $('opt-skip-media').checked,
+        }),
+      });
+      const est = await res.json();
+      if (!res.ok) {
+        box.className = 'estimate-box show';
+        box.textContent = est.error || 'Estimate failed';
+        return;
+      }
+      box.className = 'estimate-box show';
+      box.innerHTML = `<strong>${est.profile_count}</strong> profile(s) · ~<strong>${est.estimated_actions}</strong> actions (remaining budget: ${est.remaining_budget})<br>` +
+        `Estimated time: <strong>${est.min_minutes}–${est.max_minutes} min</strong> (expected ~${est.expected_minutes} min) · ` +
+        `<span style="color:${est.fits_daily_budget ? 'var(--ok)' : 'var(--warn)'}">${est.fits_daily_budget ? 'Fits daily budget' : 'Exceeds remaining daily budget'}</span>`;
+    });
+
+    $('start-btn').addEventListener('click', async () => {
+      $('launch-error').textContent = '';
+      const res = await fetch('/api/crawl/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          urls_text: $('urls-input').value,
+          sections: getSelectedSections(),
+          max_items: $('max-items').value || null,
+          resume: $('opt-resume').checked,
+          skip_media: $('opt-skip-media').checked,
+          mode: $('crawl-mode').value,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        $('launch-error').textContent = data.error || 'Failed to start crawl';
+        return;
+      }
+      state.logs = [];
+      renderLogs();
+      updateRunnerUI(data);
+    });
+
+    $('stop-btn').addEventListener('click', async () => {
+      const res = await fetch('/api/crawl/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      updateRunnerUI(await res.json());
+    });
+
+    // Log filters & rendering
+    document.querySelectorAll('.log-filters .chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.log-filters .chip').forEach((b) => b.classList.remove('on'));
+        btn.classList.add('on');
+        state.lvlFilter = btn.dataset.lvl;
+        renderLogs();
+      });
+    });
+    $('log-search').addEventListener('input', (e) => {
+      state.searchFilter = e.target.value.toLowerCase();
+      renderLogs();
+    });
+    $('clear-logs-btn').addEventListener('click', () => {
+      state.logs = [];
+      renderLogs();
+    });
+
+    function escHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+    }
+
+    function highlightMsg(msg) {
+      let safe = escHtml(msg);
+      safe = safe.replace(/\b(END_OF_FEED|200 OK|PASS)\b/g, '<span class="hl-ok">$1</span>');
+      safe = safe.replace(/\b(CAP|BLOCKED|CIRCUIT BREAKER|403|410|STALL_ABORT)\b/g, '<span class="hl-warn">$1</span>');
+      return safe;
+    }
+
+    function renderLogs() {
+      const vp = $('log-viewport');
+      const filtered = state.logs.filter((l) => {
+        if (state.lvlFilter !== 'ALL' && l.level !== state.lvlFilter) return false;
+        if (state.searchFilter && !l.raw.toLowerCase().includes(state.searchFilter)) return false;
+        return true;
+      });
+      vp.innerHTML = filtered.slice(-400).map((l) => {
+        const ctx = l.profile ? `<span class="ctx-badge">${escHtml(l.profile)}${l.section ? ':' + escHtml(l.section) : ''}</span>` : '';
+        const mod = l.logger && l.logger !== 'stdout' ? `<span class="mod-tag">${escHtml(l.logger.split('.').pop())}</span>` : '';
+        return `<div class="log-line"><span class="log-ts">${escHtml(l.ts || '—')}</span><span class="lvl ${l.level}">${l.level}</span><div class="log-msg">${ctx}${mod}${highlightMsg(l.message)}</div></div>`;
+      }).join('');
+      vp.scrollTop = vp.scrollHeight;
+    }
+
+    function updateRunnerUI(st) {
+      state.runnerStatus = st.status || 'idle';
+      const pill = $('runner-pill');
+      pill.className = 'pill ' + state.runnerStatus;
+      pill.textContent = state.runnerStatus.toUpperCase() + (st.elapsed_seconds != null && state.runnerStatus === 'running' ? ` · ${st.elapsed_seconds}s` : '');
+      $('start-btn').disabled = state.runnerStatus === 'running';
+      $('stop-btn').disabled = state.runnerStatus !== 'running';
+      if (st.active_profile) {
+        $('active-context').textContent = `Active: ${st.active_profile}${st.active_section ? ' / ' + st.active_section : ''}`;
+      } else if (state.runnerStatus === 'completed') {
+        $('active-context').textContent = `Completed (exit ${st.exit_code})`;
+      } else if (state.runnerStatus === 'idle') {
+        $('active-context').textContent = 'Waiting to start';
+      }
+    }
+
+    // SSE Live Log Stream
+    function connectSSE() {
+      const es = new EventSource('/api/logs/stream');
+      es.onmessage = (evt) => {
+        const msg = JSON.parse(evt.data);
+        if (msg.event === 'status') {
+          updateRunnerUI(msg.status);
+          if (msg.status.status !== 'running') refreshOverview();
+        } else if (msg.event === 'log' && msg.entry) {
+          state.logs.push(msg.entry);
+          if (state.logs.length > 1000) state.logs.shift();
+          renderLogs();
+        }
+      };
+      es.onerror = () => {
+        es.close();
+        setTimeout(connectSSE, 2000);
+      };
+    }
+
+    // Dashboard Loading
+    async function refreshOverview() {
+      const res = await fetch('/api/overview');
+      const ov = await res.json();
+      state.overview = ov;
+      $('budget-pill').textContent = `Budget: ${ov.daily_budget.used} / ${ov.daily_budget.limit}`;
+
+      const t = ov.totals;
+      const m = ov.media_totals;
+      $('kpi-grid').innerHTML = `
+        <div class="kpi"><div class="kpi-label">Profiles</div><div class="kpi-val">${t.profiles}</div><div class="kpi-sub">Total crawled</div></div>
+        <div class="kpi"><div class="kpi-label">Posts</div><div class="kpi-val">${t.posts}</div><div class="kpi-sub">Timeline items</div></div>
+        <div class="kpi"><div class="kpi-label">Reels & Videos</div><div class="kpi-val">${t.reels + t.videos}</div><div class="kpi-sub">${t.reels} reels · ${t.videos} videos</div></div>
+        <div class="kpi"><div class="kpi-label">Photos & About</div><div class="kpi-val">${t.photos}</div><div class="kpi-sub">${t.about} about sections</div></div>
+        <div class="kpi"><div class="kpi-label">Media Downloaded</div><div class="kpi-val" style="color:var(--ok)">${m.done || 0}</div><div class="kpi-sub">${m.expired || 0} expired · ${m.failed || 0} failed</div></div>
+      `;
+
+      $('profiles-count-lbl').textContent = `${ov.profiles.length} total`;
+      $('profile-list').innerHTML = ov.profiles.length ? ov.profiles.map((p) => `
+        <div class="p-card ${state.selectedProfile === p.dir_name ? 'selected' : ''}" data-key="${escHtml(p.dir_name)}">
+          ${p.profile_photo_local_url ? `<img class="avatar" src="${escHtml(p.profile_photo_local_url)}" />` : `<div class="avatar"></div>`}
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:700;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escHtml(p.name)}</div>
+            <div class="muted">${p.username ? '@' + escHtml(p.username) : escHtml(p.profile_id)} · ${escHtml(p.follower_count_text || p.availability)}</div>
+            <div class="mini-stats">
+              <span class="mini-tag">${p.counts.posts || 0}P</span>
+              <span class="mini-tag">${p.counts.reels || 0}R</span>
+              <span class="mini-tag">${p.counts.videos || 0}V</span>
+              <span class="mini-tag">${p.counts.photos || 0}Ph</span>
+            </div>
+          </div>
+        </div>
+      `).join('') : '<div class="card muted">No crawled profiles in output/ yet. Launch a crawl in the first tab!</div>';
+
+      document.querySelectorAll('.p-card').forEach((card) => {
+        card.addEventListener('click', () => selectProfile(card.dataset.key));
+      });
+      if (!state.selectedProfile && ov.profiles.length) {
+        selectProfile(ov.profiles[0].dir_name);
+      } else if (state.selectedProfile) {
+        selectProfile(state.selectedProfile);
+      }
+    }
+
+    async function selectProfile(key) {
+      state.selectedProfile = key;
+      document.querySelectorAll('.p-card').forEach((c) => c.classList.toggle('selected', c.dataset.key === key));
+      const res = await fetch('/api/profiles/' + encodeURIComponent(key));
+      if (!res.ok) return;
+      const detail = await res.json();
+      renderProfileDetail(detail);
+      loadItems(key, state.activeSectionTab);
+    }
+
+    function renderProfileDetail(detail) {
+      const c = detail.card;
+      const p = detail.profile;
+      const s = detail.summary || {};
+      const fillRates = s.count_fill_rate || {};
+      const gaps = s.gaps || [];
+
+      const fillBars = Object.entries(fillRates).map(([sec, stats]) => {
+        if (!stats || !stats.total) return '';
+        const pct = Math.round(((stats.reaction_count || 0) * 100));
+        return `<div class="card" style="padding:12px;">
+          <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700;"><span>${sec}</span><span>${stats.total} items</span></div>
+          <div class="bar-wrap">
+            <div class="bar-label"><span>Engagement count fill</span><span>${pct}%</span></div>
+            <div class="bar-bg"><div class="bar-fill ${pct < 90 ? 'warn' : ''}" style="width:${pct}%"></div></div>
+          </div>
+        </div>`;
+      }).join('');
+
+      const aboutHtml = (detail.about || []).slice(0, 6).map((a) => `
+        <div class="mini-tag" style="padding:6px 10px;font-size:12px;color:var(--text);">
+          <strong>${escHtml(a.title || a.section_type || 'Info')}:</strong> ${escHtml((a.values || []).join(' · '))}
+        </div>
+      `).join('');
+
+      $('profile-detail').innerHTML = `
+        <div class="hero">
+          ${c.cover_photo_local_url ? `<img class="cover" src="${escHtml(c.cover_photo_local_url)}" />` : `<div class="cover"></div>`}
+          <div class="hero-body">
+            ${c.profile_photo_local_url ? `<img class="hero-avatar" src="${escHtml(c.profile_photo_local_url)}" />` : ''}
+            <div style="flex:1;min-width:220px;">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h2 style="margin:0;font-size:20px;">${escHtml(c.name)}</h2>
+                <span class="pill ${c.availability === 'OK' ? 'completed' : 'error'}">${escHtml(c.availability)}</span>
+                ${c.category ? `<span class="pill">${escHtml(c.category)}</span>` : ''}
+              </div>
+              <div class="muted" style="margin-top:4px;">${escHtml(c.follower_count_text || '')} ${c.url ? `· <a href="${escHtml(c.url)}" target="_blank" rel="noreferrer">${escHtml(c.url)}</a>` : ''}</div>
+              ${c.bio ? `<p style="margin:8px 0 0;font-size:13px;color:#d1dcef;">${escHtml(c.bio)}</p>` : ''}
+            </div>
+          </div>
+        </div>
+
+        ${gaps.length ? `<div class="gap-alert"><strong>Recorded Gaps:</strong> ${gaps.map(escHtml).join(' · ')}</div>` : ''}
+        ${fillBars ? `<div class="fill-grid">${fillBars}</div>` : ''}
+        ${aboutHtml ? `<div class="card" style="margin-bottom:16px;"><div class="card-title">About Sections</div><div style="display:flex;flex-wrap:wrap;gap:8px;">${aboutHtml}</div></div>` : ''}
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div class="tabs" id="sec-tabs">
+              ${['posts', 'reels', 'videos', 'photos'].map((sec) => `<button class="tab-btn ${state.activeSectionTab === sec ? 'active' : ''}" data-sec="${sec}">${sec} (${(c.counts || {})[sec] || 0})</button>`).join('')}
+            </div>
+            <input id="item-search" type="text" placeholder="Search items..." value="${escHtml(state.itemSearch)}" style="width:220px;padding:6px 10px;font-size:12px;" />
+          </div>
+          <div id="items-grid" class="items-grid"></div>
+        </div>
+      `;
+
+      document.querySelectorAll('#sec-tabs .tab-btn').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.activeSectionTab = b.dataset.sec;
+          document.querySelectorAll('#sec-tabs .tab-btn').forEach((x) => x.classList.remove('active'));
+          b.classList.add('active');
+          loadItems(key, state.activeSectionTab);
+        });
+      });
+      $('item-search').addEventListener('input', (e) => {
+        state.itemSearch = e.target.value;
+        loadItems(key, state.activeSectionTab);
+      });
+    }
+
+    async function loadItems(profileKey, section) {
+      const res = await fetch(`/api/profiles/${encodeURIComponent(profileKey)}/${section}?q=${encodeURIComponent(state.itemSearch)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const grid = $('items-grid');
+      if (!grid) return;
+      if (!data.items.length) {
+        grid.innerHTML = `<div class="muted">No items found in ${section}.</div>`;
+        return;
+      }
+      grid.innerHTML = data.items.map((it) => {
+        let mediaEl = '';
+        if ((section === 'reels' || section === 'videos') && it.local_url) {
+          mediaEl = `<video class="item-media" controls preload="metadata" poster="${escHtml(it.thumbnail_local_url || '')}" src="${escHtml(it.local_url)}"></video>`;
+        } else if (it.thumbnail_local_url) {
+          mediaEl = `<img class="item-media" src="${escHtml(it.thumbnail_local_url)}" loading="lazy" />`;
+        } else if (it.local_url) {
+          mediaEl = `<img class="item-media" src="${escHtml(it.local_url)}" loading="lazy" />`;
+        } else if (it.media_local_urls && it.media_local_urls.length) {
+          mediaEl = `<img class="item-media" src="${escHtml(it.media_local_urls[0])}" loading="lazy" />`;
+        }
+        const caption = it.text || it.title || it.accessibility_caption || `(id: ${it.id})`;
+        const countsStr = section === 'photos'
+          ? (it.width && it.height ? `${it.width}×${it.height}` : '')
+          : `👍 ${it.reaction_count ?? 'N/A'} · 💬 ${it.comment_count ?? 'N/A'} · ↗ ${it.share_count ?? 'N/A'}`;
+        return `<div class="item-card">
+          ${mediaEl}
+          <div class="item-body">
+            <div class="item-text">${escHtml(caption)}</div>
+            <div class="metrics-row">
+              <span>${escHtml(countsStr)}</span>
+              ${it.quality_chosen ? `<span class="mini-tag">${escHtml(it.quality_chosen)}</span>` : ''}
+              ${it.permalink ? `<a href="${escHtml(it.permalink)}" target="_blank" rel="noreferrer">Open</a>` : ''}
+            </div>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    $('refresh-btn').addEventListener('click', refreshOverview);
+    connectSSE();
+    refreshOverview();
+  </script>
+</body>
+</html>
+

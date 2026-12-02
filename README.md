@@ -89,6 +89,12 @@ Single-profile dry run via `run_batch.ps1`:
 .\scripts\run_batch.ps1 -DryRunUrl "https://www.facebook.com/TinyTrouble3/" -MaxItems 10 -Sections "all"
 ```
 
+### Localhost Dashboard UI (`127.0.0.1`)
+Launch the interactive crawler launcher, live log viewer, and stats/media explorer:
+```powershell
+.\.venv\Scripts\python.exe -m ui.server
+```
+
 ### Validation & Integrity Tools
 ```powershell
 .\.venv\Scripts\python.exe scripts/validate_output.py output/

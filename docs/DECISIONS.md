@@ -111,6 +111,15 @@
 
 ---
 
+## Decision: Stdlib ThreadingHTTPServer + SSE localhost dashboard UI
+
+- **Date**: 2026-12-03 (Gate 7)
+- **Context**: The crawler needs a clean localhost dashboard for pasting/launching URLs, watching structured live crawl logs, and exploring crawled profiles/media/stats without adding heavy framework dependencies or exposing non-loopback network surfaces.
+- **Decision**: Implement `ui/data.py`, `ui/runner.py`, `ui/server.py`, and `ui/static/index.html` using Python stdlib `ThreadingHTTPServer` bound strictly to `127.0.0.1`, Server-Sent Events (`/api/logs/stream`) fed by a thread-safe subprocess log parser (`CrawlProcessManager`), range-capable `/media/` serving guarded by `Path.is_relative_to(output_dir)`, and a self-contained dark studio SPA.
+- **Why**: Zero extra dependencies keep setup minimal, strict `127.0.0.1` + `is_relative_to` containment prevents external exposure or traversal outside `output/`, and SSE delivers smooth real-time structured logs without polling overhead.
+
+---
+
 ## Decision Template
 
 ### Title

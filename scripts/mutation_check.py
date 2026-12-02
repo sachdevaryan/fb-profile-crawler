@@ -354,12 +354,19 @@ MUTATIONS: tuple[MutationCase, ...] = (
         new_text="        pb_match = None",
         test_files=("tests/test_sections_b2b.py",),
     ),
+    MutationCase(
+        name="UI media resolver allows path traversal outside output_dir",
+        rel_path="ui/data.py",
+        old_text="if not candidate.is_file() or not candidate.is_relative_to(root):",
+        new_text="if not candidate.is_file():",
+        test_files=("tests/test_ui.py",),
+    ),
 )
 
 
 def _copy_repo_for_mutation(dest: Path) -> None:
-    """Copy source, scripts, tests, and pytest config into an isolated temp directory."""
-    for folder in ("crawler", "scripts", "tests"):
+    """Copy source, scripts, tests, ui, and pytest config into an isolated temp directory."""
+    for folder in ("crawler", "scripts", "tests", "ui"):
         shutil.copytree(
             REPO_ROOT / folder,
             dest / folder,
