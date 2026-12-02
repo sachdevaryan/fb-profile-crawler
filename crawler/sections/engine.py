@@ -70,6 +70,7 @@ _URL_REFRESH_FIELDS = frozenset(
         "dash_video_url",
         "dash_audio_url",
         "image_urls",
+        "image_url",
         "video_urls",
         "media",
     }
@@ -811,4 +812,77 @@ class ScrollEngine:
             await self.page.reload(wait_until="domcontentloaded")
         elif action == RecoveryAction.RENAVIGATE:
             await self.page.goto(self.section_url, wait_until="domcontentloaded")
+
+
+async def run_section_scroll(
+    *,
+    section_name: str,
+    item_type: str,
+    section_url: str,
+    accepted_connections: tuple[str, ...],
+    extract_items: ExtractorFn,
+    profile_id: str,
+    profile_dir: Path,
+    session: Any,
+    checkpoint: CheckpointStore,
+    config: Any,
+    humanizer: Humanizer,
+    max_items: int | None = None,
+    resume: bool = True,
+    end_confirm_scrolls: int | None = None,
+    wait_timeout: float = 4.0,
+    sleep_fn: SleepFn = asyncio.sleep,
+    download_batch_fn: Callable[[list[Any]], Awaitable[Sequence[Any] | None]] | None = None,
+    repair_media_ids: set[str] | None = None,
+) -> SectionResult:
+    """Shared ScrollEngine + JsonlSectionWriter runner for paginated profile sections."""
+    confirm_scrolls = config.limits.end_confirm_scrolls if end_confirm_scrolls is None else end_confirm_scrolls
+    writer = JsonlSectionWriter(profile_dir / f"{section_name}.jsonl", profile_dir / f"{section_name}.json")
+    try:
+        resume_state = checkpoint.get_resume_state(profile_id, section_name)
+        already_done = (
+            resume
+            and resume_state is not None
+            and resume_state.status == "done"
+            and resume_state.stop_reason == StopReason.END_OF_FEED.value
+        )
+        if not already_done:
+            current_url = str(getattr(session.page, "url", "") or "").rstrip("/")
+            if current_url != section_url.rstrip("/"):
+                session.collector.drain()
+                await session.page.goto(section_url, wait_until="domcontentloaded")
+                for b in await session.collector.wait_for_new(timeout=wait_timeout):
+                    await session.collector.queue.put(b)
+
+        engine = ScrollEngine(
+            page=session.page,
+            collector=session.collector,
+            checkpoint=checkpoint,
+            profile_id=profile_id,
+            section_name=section_name,
+            item_type=item_type,
+            section_url=section_url,
+            extract_items=extract_items,
+            humanizer=humanizer,
+            stall_config=config.stall,
+            max_items=max_items,
+            max_scrolls=config.limits.max_scrolls_per_section,
+            end_confirm_scrolls=confirm_scrolls,
+            end_confirm_reload=config.limits.end_confirm_reload,
+            end_confirm_reload_max_items=config.limits.end_confirm_reload_max_items,
+            accepted_connections=accepted_connections,
+            on_new_item=writer.append,
+            on_merge_item=writer.merge_item,
+            on_batch_saved=download_batch_fn,
+            repair_media_ids=repair_media_ids,
+            resume=resume,
+            wait_timeout=wait_timeout,
+            sleep_fn=sleep_fn,
+        )
+        result = await engine.run()
+        writer.finalize_json_array()
+        return result
+    finally:
+        writer.close()
+
 

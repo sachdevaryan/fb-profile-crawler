@@ -208,6 +208,8 @@ def _infer_connection_key(path_parts: Sequence[str], prefer_keys: Sequence[str])
         "timeline_list_feed_units",
         "aggregated_fb_shorts",
         "video_feed_unit_feed",
+        "all_videos",
+        "videos",
         "pageItems",
         "profile_tile_sections",
     )
@@ -782,6 +784,25 @@ def parse_about(
     return list(sections_by_id.values()), page_info
 
 
+def extract_about_tab_urls(payload: PayloadInput) -> list[str]:
+    """Extract sub-tab About directory URLs from about_app_sections.all_collections."""
+    objs = _ensure_objects(payload)
+    urls: list[str] = []
+    seen: set[str] = set()
+    for node in find_nodes(objs, required_keys=("all_collections",)):
+        ac = node.get("all_collections")
+        if not isinstance(ac, dict):
+            continue
+        for entry in ac.get("nodes") or []:
+            if not isinstance(entry, dict):
+                continue
+            raw_url = _as_str(entry.get("url"))
+            if raw_url and "facebook.com/" in raw_url and raw_url not in seen:
+                seen.add(raw_url)
+                urls.append(raw_url)
+    return urls
+
+
 def parse_posts_page(
     payload: PayloadInput,
     *,
@@ -1147,7 +1168,10 @@ def parse_reels_page(
 ) -> tuple[list[Video], PageInfo]:
     """Parse Reels or Video container payloads into (list[Video], PageInfo)."""
     objs = _ensure_objects(payload)
-    page_info = extract_page_info(objs, prefer_keys=("aggregated_fb_shorts", "video_feed_unit_feed", "pageItems"))
+    page_info = extract_page_info(
+        objs,
+        prefer_keys=("aggregated_fb_shorts", "video_feed_unit_feed", "all_videos", "videos", "pageItems"),
+    )
     videos_by_id: dict[str, Video] = {}
 
     # 1. ProfileCometAppCollectionReelsRendererPaginationQuery & AppSectionFeed (REELS)
@@ -1278,9 +1302,12 @@ def parse_reels_page(
             view_count = _as_int(vnode.get("play_count") or vnode.get("video_view_count")) or parse_compact_count(
                 view_text
             )
+            has_dash, dash_v, dash_a = _detect_dash_info([vnode])
+            media_missing_reason: str | None = "dash_only" if (not prog_urls and has_dash) else None
             candidate = Video(
                 id=vid,
                 is_reel=is_reel,
+                title=_extract_text(vnode.get("name")) or _extract_text(vnode.get("title")),
                 owner_id=_as_str(owner.get("id")),
                 owner_name=_as_str(owner.get("name")),
                 owner_url=_as_str(owner.get("url")),
@@ -1289,6 +1316,10 @@ def parse_reels_page(
                 progressive_url=prog_urls[0] if prog_urls else None,
                 progressive_quality=best_q,
                 progressive_urls=prog_urls,
+                quality_chosen=best_q,
+                media_missing_reason=media_missing_reason,
+                dash_video_url=dash_v,
+                dash_audio_url=dash_a,
                 thumbnail_url=thumb,
                 duration_ms=_as_int(vnode.get("playable_duration_in_ms")),
                 duration_seconds=_as_float(vnode.get("length_in_second")),

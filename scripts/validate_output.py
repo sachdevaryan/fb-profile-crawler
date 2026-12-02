@@ -40,6 +40,9 @@ FILL_FIELDS: tuple[str, ...] = (
 )
 
 POSTS_NA_FIELDS: frozenset[str] = frozenset({"duration", "play_count_raw"})
+PHOTOS_NA_FIELDS: frozenset[str] = frozenset(
+    {"reaction_count", "comment_count", "share_count", "duration", "play_count_raw"}
+)
 POSTS_REQUIRED_FIELDS: tuple[str, ...] = (
     "text",
     "timestamp",
@@ -57,6 +60,8 @@ REELS_REQUIRED_FIELDS: tuple[str, ...] = (
     "play_count_raw",
     "owner",
 )
+VIDEOS_REQUIRED_FIELDS: tuple[str, ...] = ("media_urls", "duration", "owner")
+PHOTOS_REQUIRED_FIELDS: tuple[str, ...] = ("media_urls", "owner")
 REELS_WARN_ONLY_FIELDS: frozenset[str] = frozenset({"reaction_count", "comment_count", "share_count"})
 
 
@@ -85,19 +90,20 @@ class ProfileValidation:
     posts: SectionStats
     reels: SectionStats
     errors: tuple[str, ...]
+    extra_sections: tuple[SectionStats, ...] = ()
+
+    @property
+    def all_sections(self) -> tuple[SectionStats, ...]:
+        return (self.posts, self.reels, *self.extra_sections)
 
     @property
     def passed(self) -> bool:
-        return (
-            not self.errors
-            and self.posts.count_matches
-            and self.reels.count_matches
-            and not self.posts.duplicate_ids
-            and not self.reels.duplicate_ids
-            and not self.posts.foreign_owner_ids
-            and not self.reels.foreign_owner_ids
-            and not self.posts.threshold_failures
-            and not self.reels.threshold_failures
+        return not self.errors and all(
+            sec.count_matches
+            and not sec.duplicate_ids
+            and not sec.foreign_owner_ids
+            and not sec.threshold_failures
+            for sec in self.all_sections
         )
 
 
@@ -121,11 +127,13 @@ def _has_media_url(rec: dict[str, Any], section: str) -> bool:
             if isinstance(asset, dict) and asset.get("url"):
                 return True
         return False
+    if section == "photos":
+        return bool(rec.get("image_url") or rec.get("thumbnail_url"))
     return bool(rec.get("progressive_url") or rec.get("progressive_urls") or rec.get("thumbnail_url"))
 
 
 def _has_duration(rec: dict[str, Any], section: str) -> bool:
-    if section == "reels":
+    if section in ("reels", "videos"):
         return rec.get("duration_ms") is not None or rec.get("duration_seconds") is not None
     for asset in rec.get("media") or []:
         if isinstance(asset, dict) and asset.get("duration_ms") is not None:
@@ -197,7 +205,13 @@ def _validate_section(
                 fill_counts[field] += 1
 
     duplicates = tuple(sorted(item_id for item_id, cnt in id_counts.items() if cnt > 1))
-    required_fields = POSTS_REQUIRED_FIELDS if section == "posts" else REELS_REQUIRED_FIELDS
+    req_by_section: dict[str, tuple[str, ...]] = {
+        "posts": POSTS_REQUIRED_FIELDS,
+        "reels": REELS_REQUIRED_FIELDS,
+        "videos": VIDEOS_REQUIRED_FIELDS,
+        "photos": PHOTOS_REQUIRED_FIELDS,
+    }
+    required_fields = req_by_section.get(section, REELS_REQUIRED_FIELDS)
     threshold_failures: list[str] = []
     threshold_warnings: list[str] = []
     if rows:
@@ -284,18 +298,34 @@ def validate_profile_dir(
         threshold=threshold,
     )
 
+    extra_sections: list[SectionStats] = []
+    for extra_sec in ("videos", "photos"):
+        extra_jsonl = profile_dir / f"{extra_sec}.jsonl"
+        if extra_jsonl.exists() or extra_sec in counts:
+            extra_sections.append(
+                _validate_section(
+                    section=extra_sec,
+                    jsonl_path=extra_jsonl,
+                    expected_count=int(counts.get(extra_sec, 0)),
+                    allowed_owner_ids=allowed_ids,
+                    threshold=threshold,
+                )
+            )
+
     return ProfileValidation(
         profile_name=profile_dir.name,
         target_ids=tuple(sorted(allowed_ids)),
         posts=posts_stats,
         reels=reels_stats,
         errors=(),
+        extra_sections=tuple(extra_sections),
     )
 
 
 def discover_profile_dirs(target: Path) -> list[Path]:
     """Return target itself if it is a profile directory, else all data subdirectories under target."""
-    if (target / "summary.json").exists() or (target / "posts.jsonl").exists() or (target / "reels.jsonl").exists():
+    markers = ("summary.json", "posts.jsonl", "reels.jsonl", "videos.jsonl", "photos.jsonl")
+    if any((target / m).exists() for m in markers):
         return [target]
     if not target.is_dir():
         return []
@@ -303,13 +333,15 @@ def discover_profile_dirs(target: Path) -> list[Path]:
     for child in sorted(target.iterdir()):
         if not child.is_dir():
             continue
-        if (child / "summary.json").exists() or (child / "posts.jsonl").exists() or (child / "reels.jsonl").exists():
+        if any((child / m).exists() for m in markers):
             found.append(child)
     return found
 
 
 def _format_cell(sec: SectionStats, field: str) -> str:
     if sec.section == "posts" and field in POSTS_NA_FIELDS:
+        return "N/A"
+    if sec.section == "photos" and field in PHOTOS_NA_FIELDS:
         return "N/A"
     numerator = sec.fill_counts[field]
     denominator = sec.eligible_counts.get(field, sec.records)
@@ -332,8 +364,8 @@ def _write_markdown_report(results: list[ProfileValidation], report_path: Path, 
         "| --- | --- | ---: | --- | ---: | ---: | ---: | --- |",
     ]
     for item in results:
-        foreign_cnt = len(item.posts.foreign_owner_ids) + len(item.reels.foreign_owner_ids)
-        thresh_cnt = len(item.posts.threshold_failures) + len(item.reels.threshold_failures)
+        foreign_cnt = sum(len(s.foreign_owner_ids) for s in item.all_sections)
+        thresh_cnt = sum(len(s.threshold_failures) for s in item.all_sections)
         status = "PASS" if item.passed else "FAIL"
         lines.append(
             f"| {item.profile_name} | {item.posts.records}/{item.posts.expected_count} | "
@@ -351,14 +383,15 @@ def _write_markdown_report(results: list[ProfileValidation], report_path: Path, 
         ]
     )
     for item in results:
-        for sec in (item.posts, item.reels):
+        for sec in item.all_sections:
             cells = [_format_cell(sec, f) for f in FILL_FIELDS]
             lines.append(f"| {item.profile_name} | {sec.section} | {sec.records} | " + " | ".join(cells) + " |")
 
     all_failures = [
         f"{item.profile_name}: {msg}"
         for item in results
-        for msg in (*item.posts.threshold_failures, *item.reels.threshold_failures)
+        for sec in item.all_sections
+        for msg in sec.threshold_failures
     ]
     if all_failures:
         lines.extend(["", "## Threshold Failures", ""])
@@ -367,7 +400,8 @@ def _write_markdown_report(results: list[ProfileValidation], report_path: Path, 
     all_warnings = [
         f"{item.profile_name}: {msg}"
         for item in results
-        for msg in (*item.posts.threshold_warnings, *item.reels.threshold_warnings)
+        for sec in item.all_sections
+        for msg in sec.threshold_warnings
     ]
     if all_warnings:
         lines.extend(["", "## Threshold Warnings", ""])
@@ -405,8 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     integrity_table.add_column("Status", justify="center")
 
     for res in results:
-        foreign_cnt = len(res.posts.foreign_owner_ids) + len(res.reels.foreign_owner_ids)
-        thresh_cnt = len(res.posts.threshold_failures) + len(res.reels.threshold_failures)
+        foreign_cnt = sum(len(s.foreign_owner_ids) for s in res.all_sections)
+        thresh_cnt = sum(len(s.threshold_failures) for s in res.all_sections)
         badge = "[green]PASS[/green]" if res.passed else "[red bold]FAIL[/red bold]"
         integrity_table.add_row(
             res.profile_name,
@@ -427,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     for field in FILL_FIELDS:
         fill_table.add_column(field, justify="right")
     for res in results:
-        for sec in (res.posts, res.reels):
+        for sec in res.all_sections:
             fill_table.add_row(
                 res.profile_name,
                 sec.section,
@@ -437,10 +471,11 @@ def main(argv: list[str] | None = None) -> int:
     console.print(fill_table)
 
     for res in results:
-        for failure in (*res.posts.threshold_failures, *res.reels.threshold_failures):
-            console.print(f"[red bold]THRESHOLD FAIL[/red bold] ({res.profile_name}): {failure}")
-        for warning in (*res.posts.threshold_warnings, *res.reels.threshold_warnings):
-            console.print(f"[yellow bold]THRESHOLD WARN[/yellow bold] ({res.profile_name}): {warning}")
+        for sec in res.all_sections:
+            for failure in sec.threshold_failures:
+                console.print(f"[red bold]THRESHOLD FAIL[/red bold] ({res.profile_name}): {failure}")
+            for warning in sec.threshold_warnings:
+                console.print(f"[yellow bold]THRESHOLD WARN[/yellow bold] ({res.profile_name}): {warning}")
 
     db_path = resolve_checkpoint_db(args.target, args.db)
     consistency_results: list[ProfileConsistency] = []

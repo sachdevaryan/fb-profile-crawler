@@ -312,6 +312,27 @@ MUTATIONS: tuple[MutationCase, ...] = (
         new_text='                self.checkpoint.record_media(\n                    task.profile_id,\n                    task.url,\n                    "done",\n                    item_id=task.item_id,',
         test_files=("tests/test_downloader.py",),
     ),
+    MutationCase(
+        name="crawl_about skips discovered sub-tabs",
+        rel_path="crawler/sections/about.py",
+        old_text="while subtab_queue and subtabs_visited < max_subtabs:",
+        new_text="while False and subtab_queue and subtabs_visited < max_subtabs:",
+        test_files=("tests/test_sections_b2b.py",),
+    ),
+    MutationCase(
+        name="parse_sections_arg skips invalid section validation",
+        rel_path="crawler/main.py",
+        old_text='    if unknown:\n        raise ValueError(f"Unknown section(s): {\', \'.join(unknown)}. Expected: all or {\', \'.join(ALL_SECTIONS)}")',
+        new_text='    if False and unknown:\n        raise ValueError(f"Unknown section(s): {\', \'.join(unknown)}. Expected: all or {\', \'.join(ALL_SECTIONS)}")',
+        test_files=("tests/test_sections_b2b.py",),
+    ),
+    MutationCase(
+        name="crawl_photos skips batch photo download",
+        rel_path="crawler/sections/photos.py",
+        old_text="download_batch_fn=_download_batch if downloader is not None else None,",
+        new_text="download_batch_fn=None,",
+        test_files=("tests/test_sections_b2b.py",),
+    ),
 )
 
 

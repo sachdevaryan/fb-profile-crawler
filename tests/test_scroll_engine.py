@@ -597,6 +597,7 @@ def test_mid_crawl_block_saves_checkpoint_and_cli_exits_nonzero(tmp_path: Path) 
             run_crawl(
                 ["https://www.facebook.com/testbrand"],
                 cfg,
+                sections=("posts", "reels"),
                 session=session,
                 checkpoint=store,
                 humanizer=hum,
@@ -738,6 +739,7 @@ def test_main_end_to_end_offline_outputs_and_summary(tmp_path: Path) -> None:
             run_crawl(
                 ["https://www.facebook.com/testbrand"],
                 cfg,
+                sections=("posts", "reels"),
                 session=session,
                 checkpoint=store,
                 humanizer=hum,
@@ -801,6 +803,7 @@ def test_main_keyboard_interrupt_flushes_jsonl_and_exits_cleanly(tmp_path: Path)
             run_crawl(
                 ["https://www.facebook.com/testbrand"],
                 cfg,
+                sections=("posts", "reels"),
                 session=session,
                 checkpoint=store,
                 humanizer=hum,
@@ -2023,6 +2026,7 @@ def test_summary_json_records_count_fill_rate_and_plain_language_gaps(tmp_path: 
             run_crawl(
                 ["https://www.facebook.com/testbrand"],
                 cfg,
+                sections=("posts", "reels"),
                 session=session,
                 checkpoint=store,
                 humanizer=hum,

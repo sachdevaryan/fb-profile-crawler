@@ -84,6 +84,15 @@
 
 ---
 
+## Decision: Shared paginated section runner & bounded About sub-tab traversal
+
+- **Date**: 2026-12-02 (Gate 3)
+- **Context**: Extending from `posts` and `reels` to `about`, `videos`, and `photos` introduces repeated scroll/checkpoint/JSONL/media-download orchestration plus About sub-tab links (`all_collections.nodes[]`). Meanwhile, `samples/` contains captured `About` and `Photos` pagination queries (`ProfileCometAboutAppSectionQuery`, `ProfileCometAppCollectionPhotosRendererPaginationQuery`) but lacks a dedicated `/videos` tab scroll sample, creating risk of missed pagination events if query dispatch is brittle.
+- **Decision**: Extract `run_section_scroll(...)` into `crawler/sections/engine.py` to drive `videos.py` and `photos.py` identically, widen `ResponseCollector` dispatch for `VIDEOS` (`ProfileCometAppSectionFeedPaginationQuery`, `*VideosPagination*`, and generic `Video`/`Photo`/`profile_field_sections` fallbacks), implement bounded sub-tab traversal (`max_subtabs=6`) in `crawler/sections/about.py` syncing `about.json` and `profile.json`, add `--sections` CLI selection, and extend `scripts/validate_output.py` / `scripts/check_consistency.py` across `videos` and `photos`.
+- **Why**: Parameterizing the shared scroll runner avoids duplicating checkpoint/resume/JSONL/media wiring, generic `Video`/`Photo` collector fallbacks protect against unseen query names when live-crawling `/videos`, and `--sections` enables fast targeted validation or retries without re-crawling untouched tabs.
+
+---
+
 ## Decision Template
 
 ### Title

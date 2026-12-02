@@ -18,6 +18,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SECTION_TO_ITEM_TYPE: tuple[tuple[str, str, str], ...] = (
     ("posts", "post", "posts.jsonl"),
     ("reels", "reel", "reels.jsonl"),
+    ("videos", "video", "videos.jsonl"),
+    ("photos", "photo", "photos.jsonl"),
 )
 
 
@@ -53,7 +55,8 @@ class ProfileConsistency:
 
 def discover_profile_dirs(target: Path) -> list[Path]:
     """Return target if it is a profile directory, else all profile subdirectories under target."""
-    if (target / "summary.json").exists() or (target / "posts.jsonl").exists() or (target / "reels.jsonl").exists():
+    markers = ("summary.json", "posts.jsonl", "reels.jsonl", "videos.jsonl", "photos.jsonl")
+    if any((target / m).exists() for m in markers):
         return [target]
     if not target.is_dir():
         return []
@@ -61,7 +64,7 @@ def discover_profile_dirs(target: Path) -> list[Path]:
     for child in sorted(target.iterdir()):
         if not child.is_dir():
             continue
-        if (child / "summary.json").exists() or (child / "posts.jsonl").exists() or (child / "reels.jsonl").exists():
+        if any((child / m).exists() for m in markers):
             found.append(child)
     return found
 
@@ -131,7 +134,10 @@ def check_profile_consistency(profile_dir: Path, db_path: Path) -> ProfileConsis
                 (profile_id, item_type),
             ).fetchall()
             sqlite_ids = {str(r["fb_id"]) for r in rows}
-            jsonl_ids = _read_jsonl_ids(profile_dir / jsonl_name)
+            jsonl_path = profile_dir / jsonl_name
+            jsonl_ids = _read_jsonl_ids(jsonl_path)
+            if section_name in ("videos", "photos") and not sqlite_ids and not jsonl_path.exists():
+                continue
 
             missing_in_jsonl = tuple(sorted(sqlite_ids - jsonl_ids))
             missing_in_sqlite = tuple(sorted(jsonl_ids - sqlite_ids))

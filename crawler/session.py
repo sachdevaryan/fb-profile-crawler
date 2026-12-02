@@ -292,16 +292,23 @@ class ResponseCollector:
             batch.posts, batch.page_info = parse_posts_page(objs)
             return _finalize_batch()
 
-        if fname in (
-            "ProfileCometAppCollectionReelsRendererPaginationQuery",
-            "FBUnifiedVideoContainerQuery",
-            "FBUnifiedVideoRootWithEntrypointQuery",
+        if (
+            fname
+            in (
+                "ProfileCometAppCollectionReelsRendererPaginationQuery",
+                "FBUnifiedVideoContainerQuery",
+                "FBUnifiedVideoRootWithEntrypointQuery",
+                "ProfilePlusCometLiveVideosRootQuery",
+            )
+            or "VideosRendererPagination" in fname
+            or "VideosPagination" in fname
+            or "VideoCollection" in fname
         ):
             batch.videos, batch.page_info = parse_reels_page(objs)
             batch.owner_ref = parse_video_owner(objs)
             return _finalize_batch()
 
-        if fname == "ProfileCometAppCollectionPhotosRendererPaginationQuery":
+        if fname == "ProfileCometAppCollectionPhotosRendererPaginationQuery" or "PhotosRendererPagination" in fname:
             batch.photos, batch.page_info = parse_photos_page(objs)
             return _finalize_batch()
 
@@ -317,20 +324,32 @@ class ResponseCollector:
                 for sec in find_nodes(objs, required_keys=("section_type",))
                 if sec.get("section_type")
             }
-            if "REELS" in section_types:
+            if "REELS" in section_types or "VIDEOS" in section_types:
                 batch.videos, batch.page_info = parse_reels_page(objs)
             elif "PHOTOS" in section_types:
                 batch.photos, batch.page_info = parse_photos_page(objs)
+            elif find_nodes(objs, typename="Photo"):
+                batch.photos, batch.page_info = parse_photos_page(objs, diagnostics_dir=None)
+            elif find_nodes(objs, typename="Video"):
+                batch.videos, batch.page_info = parse_reels_page(objs, diagnostics_dir=None)
             return _finalize_batch()
 
         # Generic fallback when friendly_name is absent or unrecognized
         if find_nodes(objs, required_keys=("profile_header_renderer",)):
             batch.profiles, batch.page_info = parse_header(objs, diagnostics_dir=None)
+        elif find_nodes(objs, required_keys=("profile_field_sections",)):
+            batch.about, batch.page_info = parse_about(objs, diagnostics_dir=None)
         elif find_nodes(objs, required_keys=("timeline_list_feed_units",)):
             batch.posts, batch.page_info = parse_posts_page(objs, diagnostics_dir=None)
-        elif find_nodes(objs, required_keys=("aggregated_fb_shorts",)) or any(
-            "FeedbackBar" in str(o.get("label") or "") for o in objs
+        elif (
+            find_nodes(objs, required_keys=("aggregated_fb_shorts",))
+            or find_nodes(objs, required_keys=("video_feed_unit_feed",))
+            or any("FeedbackBar" in str(o.get("label") or "") for o in objs)
         ):
+            batch.videos, batch.page_info = parse_reels_page(objs, diagnostics_dir=None)
+        elif find_nodes(objs, typename="Photo"):
+            batch.photos, batch.page_info = parse_photos_page(objs, diagnostics_dir=None)
+        elif find_nodes(objs, typename="Video"):
             batch.videos, batch.page_info = parse_reels_page(objs, diagnostics_dir=None)
 
         return _finalize_batch()

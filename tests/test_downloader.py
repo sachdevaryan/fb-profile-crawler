@@ -484,6 +484,7 @@ def test_end_to_end_expired_403_and_repair_media_selectively_refreshes(tmp_path:
             run_crawl(
                 ["https://www.facebook.com/brandone"],
                 cfg,
+                sections=("posts", "reels"),
                 session=session,
                 checkpoint=store,
                 humanizer=hum,
@@ -609,6 +610,7 @@ def test_skip_media_flag_downloads_nothing_and_records_summary(tmp_path: Path) -
                 ["https://www.facebook.com/brandone"],
                 cfg,
                 skip_media=True,
+                sections=("posts", "reels"),
                 session=session,
                 checkpoint=store,
                 humanizer=hum,
