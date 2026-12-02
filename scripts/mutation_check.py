@@ -1,0 +1,182 @@
+"""Run automated mutation checks in an isolated temp copy and write docs/MUTATION_REPORT.md."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from rich.console import Console
+from rich.table import Table
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REPORT_PATH = REPO_ROOT / "docs" / "MUTATION_REPORT.md"
+
+
+@dataclass(frozen=True)
+class MutationCase:
+    """Single source-code mutation paired with the test file(s) expected to fail."""
+
+    name: str
+    rel_path: str
+    old_text: str
+    new_text: str
+    test_files: tuple[str, ...]
+
+
+MUTATIONS: tuple[MutationCase, ...] = (
+    MutationCase(
+        name="parse_header skips delegate_page.category_name",
+        rel_path="crawler/parsers/graphql.py",
+        old_text='if not category:\n            category = _as_str(dp.get("category_name"))',
+        new_text='if False and not category:\n            category = _as_str(dp.get("category_name"))',
+        test_files=("tests/test_parser_gaps.py",),
+    ),
+    MutationCase(
+        name="parse_posts_page stops filtering sponsored_data",
+        rel_path="crawler/parsers/graphql.py",
+        old_text=(
+            'if story.get("sponsored_data") is not None:\n'
+            '        logger.debug("Skipping sponsored Story node %s", story.get("post_id") or story.get("id"))\n'
+            "        return None"
+        ),
+        new_text=(
+            'if False and story.get("sponsored_data") is not None:\n'
+            '        logger.debug("Skipping sponsored Story node %s", story.get("post_id") or story.get("id"))\n'
+            "        return None"
+        ),
+        test_files=("tests/test_ssr_and_audit.py",),
+    ),
+    MutationCase(
+        name="parse_reels_page picks SD over HD",
+        rel_path="crawler/parsers/graphql.py",
+        old_text='_QUALITY_RANK = {"HD": 3, "SD": 1}',
+        new_text='_QUALITY_RANK = {"HD": 1, "SD": 3}',
+        test_files=("tests/test_parser_gaps.py",),
+    ),
+    MutationCase(
+        name="checkpoint.save_cursor becomes a no-op",
+        rel_path="crawler/checkpoint.py",
+        old_text='"""Persist the latest pagination cursor for a section."""\n        now = _utc_now_iso()',
+        new_text='"""Persist the latest pagination cursor for a section."""\n        return\n        now = _utc_now_iso()',
+        test_files=("tests/test_checkpoint.py",),
+    ),
+    MutationCase(
+        name="blockdetect returns OK for checkpoint page",
+        rel_path="crawler/blockdetect.py",
+        old_text=(
+            "if any(marker in url_l for marker in _CHECKPOINT_URL_MARKERS):\n"
+            '        return BlockAssessment(PageState.CHECKPOINT, "Checkpoint URL detected", codes)\n'
+            "    if any(code in _CHECKPOINT_GQL_CODES for code in codes) or any(\n"
+            "        marker in combined_text for marker in _CHECKPOINT_TEXT_MARKERS\n"
+            "    ):\n"
+            '        return BlockAssessment(PageState.CHECKPOINT, "Checkpoint or account lock detected", codes)'
+        ),
+        new_text=(
+            "if any(marker in url_l for marker in _CHECKPOINT_URL_MARKERS):\n"
+            '        return BlockAssessment(PageState.OK, "Checkpoint URL detected", codes)\n'
+            "    if any(code in _CHECKPOINT_GQL_CODES for code in codes) or any(\n"
+            "        marker in combined_text for marker in _CHECKPOINT_TEXT_MARKERS\n"
+            "    ):\n"
+            '        return BlockAssessment(PageState.OK, "Checkpoint or account lock detected", codes)'
+        ),
+        test_files=("tests/test_blockdetect.py",),
+    ),
+    MutationCase(
+        name="classify_url maps /reel/ to PROFILE",
+        rel_path="crawler/resolver.py",
+        old_text='if segments[0] == "reel":\n        return UrlKind.VIDEO',
+        new_text='if segments[0] == "reel":\n        return UrlKind.PROFILE',
+        test_files=("tests/test_resolver_url.py",),
+    ),
+)
+
+
+def _copy_repo_for_mutation(dest: Path) -> None:
+    """Copy source, tests, and pytest config into an isolated temp directory."""
+    for folder in ("crawler", "tests"):
+        shutil.copytree(
+            REPO_ROOT / folder,
+            dest / folder,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+    for filename in ("config.yaml", "pytest.ini"):
+        src = REPO_ROOT / filename
+        if src.exists():
+            shutil.copy2(src, dest / filename)
+
+
+def _run_mutation(case: MutationCase) -> tuple[str, int, str]:
+    """Apply case in a fresh temp copy and return (status, exit_code, detail)."""
+    with tempfile.TemporaryDirectory(prefix="fb_mut_") as tmp_dir:
+        work_dir = Path(tmp_dir)
+        _copy_repo_for_mutation(work_dir)
+        target_file = work_dir / case.rel_path
+        content = target_file.read_text(encoding="utf-8")
+        if case.old_text not in content:
+            return "error", 2, f"Target snippet not found in {case.rel_path}"
+
+        mutated = content.replace(case.old_text, case.new_text, 1)
+        target_file.write_text(mutated, encoding="utf-8")
+
+        cmd = [sys.executable, "-m", "pytest", "-x", "-q", *case.test_files]
+        proc = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True)
+        if proc.returncode != 0:
+            summary_line = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-1]
+            return "killed", proc.returncode, summary_line
+        return "survived", 0, "Tests unexpectedly passed"
+
+
+def _write_report(results: list[tuple[MutationCase, str, str]]) -> None:
+    now_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    killed = sum(1 for _, status, _ in results if status == "killed")
+    lines = [
+        "# Mutation Check Report",
+        "",
+        f"Generated: `{now_str}` — **{killed}/{len(results)} mutations killed**.",
+        "",
+        "| Mutation | Target File | Tests | Outcome | Detail |",
+        "| :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for case, status, detail in results:
+        tests_str = ", ".join(case.test_files)
+        safe_detail = detail.replace("|", "\\|")
+        lines.append(f"| {case.name} | `{case.rel_path}` | `{tests_str}` | **{status}** | {safe_detail} |")
+    lines.append("")
+    REPORT_PATH.write_text("\n".join(lines), encoding="utf-8")
+
+
+def main() -> int:
+    console = Console()
+    results: list[tuple[MutationCase, str, str]] = []
+
+    for case in MUTATIONS:
+        status, _, detail = _run_mutation(case)
+        results.append((case, status, detail))
+
+    table = Table(title="Mutation Check Results")
+    table.add_column("Mutation", style="cyan")
+    table.add_column("File")
+    table.add_column("Tests")
+    table.add_column("Outcome", justify="center")
+
+    any_failed = False
+    for case, status, _ in results:
+        style = "green" if status == "killed" else "red bold"
+        if status != "killed":
+            any_failed = True
+        table.add_row(case.name, case.rel_path, ", ".join(case.test_files), f"[{style}]{status.upper()}[/{style}]")
+
+    console.print(table)
+    _write_report(results)
+    console.print(f"Wrote {REPORT_PATH.relative_to(REPO_ROOT)}")
+    return 1 if any_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
