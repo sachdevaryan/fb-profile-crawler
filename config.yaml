@@ -29,7 +29,7 @@ pacing:
 limits:
   max_actions_per_minute: 18
   per_profile_cooldown_seconds: 180.0
-  daily_action_budget: 2500
+  daily_action_budget: 5000
   max_scrolls_per_section: 400
   end_confirm_scrolls: 6
   end_confirm_reload: auto
