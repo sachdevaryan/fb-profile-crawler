@@ -12,7 +12,7 @@ from crawler.downloader import MediaDownloader, download_videos_media
 from crawler.humanize import Humanizer
 from crawler.models import PageInfo, Video
 from crawler.resolver import ProfileTarget, UrlKind
-from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, SectionResult
+from crawler.sections.engine import JsonlSectionWriter, ScrollEngine, SectionResult, goto_with_retry
 from crawler.session import CollectedBatch
 
 
@@ -112,7 +112,7 @@ async def crawl_reels(
         current_url = str(getattr(session.page, "url", "") or "").rstrip("/")
         if current_url != section_url.rstrip("/"):
             session.collector.drain()
-            await session.page.goto(section_url, wait_until="domcontentloaded")
+            await goto_with_retry(session.page, section_url, wait_until="domcontentloaded", sleep_fn=sleep_fn)
             for b in await session.collector.wait_for_new(timeout=wait_timeout):
                 await session.collector.queue.put(b)
 

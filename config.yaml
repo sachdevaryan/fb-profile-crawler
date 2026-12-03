@@ -5,7 +5,7 @@ browser:
   viewport_height: 850
   locale: en-US
   timezone_id: Asia/Kolkata
-  navigation_timeout_ms: 30000
+  navigation_timeout_ms: 60000
 
 pacing:
   cooldown:

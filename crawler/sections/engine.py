@@ -821,7 +821,27 @@ class ScrollEngine:
         elif action == RecoveryAction.RELOAD:
             await self.page.reload(wait_until="domcontentloaded")
         elif action == RecoveryAction.RENAVIGATE:
-            await self.page.goto(self.section_url, wait_until="domcontentloaded")
+            await goto_with_retry(self.page, self.section_url, wait_until="domcontentloaded", sleep_fn=self._sleep)
+
+
+async def goto_with_retry(
+    page: Any,
+    url: str,
+    *,
+    wait_until: str = "domcontentloaded",
+    attempts: int = 3,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> Any:
+    """Navigate to url with bounded retries on transient Playwright navigation timeouts."""
+    for attempt in range(attempts):
+        try:
+            return await page.goto(url, wait_until=wait_until)
+        except Exception as exc:
+            is_timeout = isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__ or "Timeout" in str(exc)
+            if not is_timeout or attempt + 1 >= attempts:
+                raise
+            logger.warning("Navigation timeout for %s (attempt %d/%d): %s", url, attempt + 1, attempts, exc)
+            await sleep_fn(2.0 * (attempt + 1))
 
 
 async def run_section_scroll(
@@ -860,7 +880,7 @@ async def run_section_scroll(
             current_url = str(getattr(session.page, "url", "") or "").rstrip("/")
             if current_url != section_url.rstrip("/"):
                 session.collector.drain()
-                await session.page.goto(section_url, wait_until="domcontentloaded")
+                await goto_with_retry(session.page, section_url, wait_until="domcontentloaded", sleep_fn=sleep_fn)
                 for b in await session.collector.wait_for_new(timeout=wait_timeout):
                     await session.collector.queue.put(b)
 
