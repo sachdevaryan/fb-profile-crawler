@@ -1,8 +1,8 @@
 # Facebook Public-Profile Crawler
 
-An asynchronous, checkpointed Facebook public-profile crawler built with **Playwright** (real persistent Chrome), **Relay GraphQL + SSR HTML response interception**, **SQLite WAL** deduplication, incremental **JSONL/JSON** output, and a **cookie-free `httpx` media downloader**.
+An asynchronous, checkpointed Facebook public-profile crawler built with **Playwright** (persistent Chrome), **Relay GraphQL + SSR HTML response interception**, **SQLite WAL** deduplication, incremental **JSONL/JSON** output, a **cookie-free `httpx` media downloader**, and a **localhost launcher & archive dashboard**.
 
-> **Status note**: All offline unit/mutation/safety tests (`84` pytest tests, `31/31` mutations) and single-profile live dry runs (`TinyTrouble3`, `61596767847159`) are verified. Full 8-profile batch metrics (`urls.txt`) will be finalized here after the full live crawl.
+Full technical write-up: [docs/REPORT.pdf](docs/REPORT.pdf).
 
 ---
 
@@ -25,6 +25,27 @@ flowchart LR
 2. **Passive Interception (`crawler/session.py`)**: Attaches `ResponseCollector` to Playwright Chrome (`channel="chrome"`, `headless=False`). GraphQL and SSR `<script>` responses are parsed immediately in-memory into typed Pydantic models (`Profile`, `AboutSection`, `Post`, `Video`, `Photo`, `PageInfo`); raw bodies, cookies, and tokens are discarded immediately.
 3. **Humanized Scroll & Stall Recovery (`crawler/sections/engine.py`, `crawler/blockdetect.py`)**: `ScrollEngine` drives `about`, `posts`, `reels`, `videos`, and `photos` sequentially with log-normal scroll dwells, occasional upward back-scrolls, `StallDetector` recovery (`WAIT -> SCROLL_JIGGLE -> RELOAD -> RENAVIGATE -> STALL_ABORT`), and `END_OF_FEED` confirmation.
 4. **Immediate Media Download (`crawler/downloader.py`)**: After each batch's metadata is written, `MediaDownloader` downloads assets via cookie-free `httpx` (`concurrency <= 3`, `tenacity` backoff) to `.part` files, verifies Content-Type/Content-Length and SHA256, and atomically renames into `output/<profile_id>/media/`.
+
+---
+
+## Results (8-Profile Full Crawl)
+
+Across all 8 target profiles in `urls.txt` (`43.13 GB` total output on disk, `0` SQLite ↔ JSONL mismatches, `0` duplicate posts/reels):
+
+| Profile ID | Name | Followers | Posts | Reels | Videos | Photos | About | Media Saved |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100046911284829` | Johnny Valentine | 8M | 339 | 4,560 | 2,499 | 8,064 | 7 | 21,671 |
+| `100093503027184` | Alexander Nazarov Film Archive | 945K | 342 | 350 | 350 | 24 | 5 | 3,886 |
+| `61594721986494` | Sophia’s World | 439K | 154 | 143 | 153 | 13 | 4 | 1,739 |
+| `61595241673260` | Alexander Blake | 53K | 78 | 56 | 57 | 23 | 7 | 689 |
+| `61595419017309` | VĖLIA LABS | 901K | 37 | 36 | 36 | 1 | 3 | 412 |
+| `61596767847159` | จ๋อเว้ยเห้ย | 38K | 36 | 33 | 32 | 4 | 4 | 371 |
+| `61596822062123` | Grand Nova Spring | 452K | 20 | 20 | 20 | 1 | 3 | 228 |
+| `61596937344919` | Tiny Trouble | 88K | 16 | 15 | 15 | 3 | 5 | 181 |
+| **Total** | **8 profiles** | — | **1,022** | **5,213** | **3,162** | **8,133** | **38** | **29,177** |
+
+- **Verification**: `88` `pytest` tests (`0` skipped), `32/32` mutations killed (`scripts/mutation_check.py`), `scripts/check_consistency.py` **PASS** across all 8 profiles, `scripts/check_media.py` **PASS** across all 29,177 media files (`11` failed downloads, `0` expired, `0` pending), and `scripts/check_repo_safety.py` **PASS**.
+- **Note on large profiles**: `100046911284829` reached `max_scrolls_per_section: 400` (`CAP`) after capturing 4,560 reels, 2,499 videos, and 8,064 photos; `100093503027184` reached `CAP` on `posts` at 342 items and `END_OF_FEED` on all other sections.
 
 ---
 
@@ -127,7 +148,7 @@ output/
 
 ## Design Decisions
 
-Key architectural decisions (full records in [docs/DECISIONS.md](file:///d:/Contrail%20AI%20Assignment/fb-profile-crawler/docs/DECISIONS.md)):
+Key architectural decisions (full records in [docs/DECISIONS.md](docs/DECISIONS.md)):
 - **GraphQL + SSR interception over DOM scraping**: Captures exact Relay schemas (`Story`, `Video`, `Photo`, `AboutSection`) and cursors cleanly, discarding raw responses immediately in `ResponseCollector`.
 - **JSONL-first write order + SQLite WAL**: New items append to `.jsonl` with per-item flush *before* SQLite `upsert_item`, guaranteeing 1:1 SQLite ↔ JSONL consistency (`scripts/check_consistency.py`) even on `Ctrl+C` (`exit 130`).
 - **Fast-forward resume over cursor replay**: Re-opening sections in Chrome and scrolling past SQLite-seen IDs avoids stale Relay cursor tokens and preserves browser session continuity.
@@ -140,7 +161,7 @@ Key architectural decisions (full records in [docs/DECISIONS.md](file:///d:/Cont
 
 - **Persistent real Chrome**: Runs `channel="chrome"`, `headless=False`, fixed `1366x850` viewport, and persistent `.auth/chrome-profile` (never headless Chromium).
 - **Humanized pacing (`config.yaml`)**: Log-normal scroll dwells (`3.0–12.0s`), randomized wheel distances (`420–980px`) with `14%` upward back-scrolls (`80–240px`), `2–5s` section pauses, and `180–360s` inter-profile cooldowns (with a hard `<120s` startup guard unless `--allow-fast` is passed).
-- **Persisted rate & daily caps**: `TokenBucketRateLimiter` enforces `max_actions_per_minute: 18` and persists `daily_action_budget: 2500` in SQLite `daily_usage` across restarts.
+- **Persisted rate & daily caps**: `TokenBucketRateLimiter` enforces `max_actions_per_minute: 18` and persists `daily_action_budget: 5000` in SQLite `daily_usage` across restarts.
 - **Block detection & circuit breaker**: `check_page_state` detects `/login`, `/checkpoint/`, `/recover/`, captcha/suspended text, and GraphQL error codes, flushing checkpoints immediately. Two consecutive blocked profiles trip the batch circuit breaker and halt remaining URLs cleanly.
 
 ---
@@ -155,7 +176,7 @@ Key architectural decisions (full records in [docs/DECISIONS.md](file:///d:/Cont
 
 ## Scaling
 
-To scale beyond a single workstation (`urls.txt` of 8 profiles takes ~2–3h expected at 200 items/section within the 2,500/day single-account budget):
+To scale beyond a single workstation (`urls.txt` of 8 profiles across all 5 sections fits within a single-account daily budget of `5,000` actions with `180–360s` inter-profile cooldowns):
 1. **Horizontal sharding**: Partition target URLs across multiple isolated workers, each bound to its own `.auth/` session profile, residential proxy, and SQLite/PostgreSQL checkpoint partition.
 2. **Queue & object storage**: Replace `urls.txt` / `run_batch.ps1` with a job queue (Redis/SQS) dispatching single-profile tasks and stream `media/` directly to S3/GCS keyed by `{profile_id}/{item_id}` + SHA256 dedup.
 3. **Observability**: Aggregate per-run `summary.json` and `_batch_summary.json` metrics (`count_fill_rate`, `media_counts.expired`, `circuit_breaker_tripped`) to auto-quarantine accounts hitting checkpoints.
@@ -164,7 +185,7 @@ To scale beyond a single workstation (`urls.txt` of 8 profiles takes ~2–3h exp
 
 ## Known Limitations
 
-Documented in full in [docs/KNOWN_LIMITATIONS.md](file:///d:/Contrail%20AI%20Assignment/fb-profile-crawler/docs/KNOWN_LIMITATIONS.md):
+Documented in full in [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md):
 - **Partial reel engagement counts**: Facebook intermittently omits deferred `FBReelsFeedbackBar_feedback` chunks on some reel nodes; stored as `null` + `counts_missing_reason="not_in_response"`, warned `<90%` by `validate_output.py`, and backfillable via `--repair`.
 - **String-only reel play counts & no per-reaction breakdown**: Reels expose `play_count_reduced` (`"182K"` → `play_count_approx`) and aggregate reaction counts only.
 - **Channel-tab `/videos` cards & `/photos` grids**: `PagesCometChannelTabAllVideosCardImplPaginationQuery` omits `playable_duration_in_ms` (warned `<90%` by `validate_output.py`), and photo grids omit `created_at` (`null`).

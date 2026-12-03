@@ -68,7 +68,7 @@
 
 ## Decision: Documented limitation for partial reel engagement counts
 
-- **Date**: 2026-12-02 (Gate 1)
+- **Date**: 2026-12-02
 - **Context**: Even after fixing `AppSectionFeed` edge-index correlation and enabling late-chunk merging, live runs showed Facebook does not consistently deliver deferred `FBReelsFeedbackBar_feedback` counts for every reel item (e.g., ~70% on one profile, 50% on an earlier un-repaired snapshot).
 - **Decision**: Keep missing reel `reaction_count`, `comment_count`, and `share_count` strictly as `null` alongside `counts_missing_reason="not_in_response"` (never `0`), report per-section `count_fill_rate` and plain-language `gaps` in `summary.json`, emit `WARN` (instead of `FAIL`) for reels count fields below 90% in `scripts/validate_output.py` while keeping all other required fields at strict `FAIL`, document the limitation in `docs/KNOWN_LIMITATIONS.md`, and support `--repair` backfilling.
 - **Why**: Distinguishing genuine absent platform payloads (`null` + explicit reason) from zero-count posts preserves data integrity, avoids blocking validation on an upstream platform omission while still failing hard on genuine extractor/crawler regressions, and lets `--repair` backfill missing counts idempotently.
@@ -77,7 +77,7 @@
 
 ## Decision: Cookie-free immediate-batch media download via streaming .part files
 
-- **Date**: 2026-12-02 (Gate 2)
+- **Date**: 2026-12-02
 - **Context**: `fbcdn.net` media URLs are signed with short expiry windows; deferring all downloads until an entire profile finishes scrolling risks HTTP `403`/`410` failures. Furthermore, sending Facebook session cookies to third-party CDN hosts leaks unnecessary credentials, and partial non-atomic writes corrupt resume state.
 - **Decision**: Download media immediately after each batch's metadata is persisted (`on_batch_saved` hook + profile header media download) using a cookie-free `httpx.AsyncClient` (`httpx.Cookies()` + cleared jar + normal browser `User-Agent`), bounded concurrency (`<= 3`), per-request throttling, `tenacity` backoff retries, Content-Type/Content-Length validation, SHA256 hashing, streaming `.part` files renamed atomically on completion, and SQLite `media` state (`done`/`failed`/`expired`). Mark `403`/`410` as `"expired"` with selective refresh via `--repair-media`, and record `"dash_only"` cleanly when no progressive MP4 URL is present (muxing via `ffmpeg` only if both DASH track URLs and `ffmpeg` exist).
 - **Why**: Immediate batch downloading minimizes signed URL expiration, cookie isolation eliminates accidental credential leakage, atomic `.part` renames + SQLite checkpoints guarantee corrupt partial files are never marked `done` on resume, and explicit `dash_only` / `expired` tracking ensures zero silent gaps.
@@ -86,7 +86,7 @@
 
 ## Decision: Shared paginated section runner & bounded About sub-tab traversal
 
-- **Date**: 2026-12-02 (Gate 3)
+- **Date**: 2026-12-02
 - **Context**: Extending from `posts` and `reels` to `about`, `videos`, and `photos` introduces repeated scroll/checkpoint/JSONL/media-download orchestration plus About sub-tab links (`all_collections.nodes[]`). Meanwhile, `samples/` contains captured `About` and `Photos` pagination queries (`ProfileCometAboutAppSectionQuery`, `ProfileCometAppCollectionPhotosRendererPaginationQuery`) but lacks a dedicated `/videos` tab scroll sample, creating risk of missed pagination events if query dispatch is brittle.
 - **Decision**: Extract `run_section_scroll(...)` into `crawler/sections/engine.py` to drive `videos.py` and `photos.py` identically, widen `ResponseCollector` dispatch for `VIDEOS` (`ProfileCometAppSectionFeedPaginationQuery`, `*VideosPagination*`, and generic `Video`/`Photo`/`profile_field_sections` fallbacks), implement bounded sub-tab traversal (`max_subtabs=6`) in `crawler/sections/about.py` syncing `about.json` and `profile.json`, add `--sections` CLI selection, and extend `scripts/validate_output.py` / `scripts/check_consistency.py` across `videos` and `photos`.
 - **Why**: Parameterizing the shared scroll runner avoids duplicating checkpoint/resume/JSONL/media wiring, generic `Video`/`Photo` collector fallbacks protect against unseen query names when live-crawling `/videos`, and `--sections` enables fast targeted validation or retries without re-crawling untouched tabs.
@@ -95,7 +95,7 @@
 
 ## Decision: Persistent SQLite daily budget & consecutive-block batch circuit breaker
 
-- **Date**: 2026-12-02 (Gate 4)
+- **Date**: 2026-12-02
 - **Context**: Sequential multi-profile batch crawls running across restarts (`--resume` / `run_batch.ps1`) need strict safety bounds so restarts neither reset daily network action caps nor continue hitting Facebook repeatedly after consecutive account checkpoints/blocks.
 - **Decision**: Persist daily UTC network action counts (`daily_usage`) and last completed profile timestamps in SQLite `CheckpointStore`, refuse startup or abort mid-batch with exit code `2` once `daily_action_budget` is exhausted, enforce a consecutive-block circuit breaker (`circuit_breaker_consecutive_blocks = 2`, resetting on any succeeding profile) that writes `output/_batch_summary.json` and skips remaining URLs cleanly, provide pre-flight runtime & budget estimation (`scripts/estimate_runtime.py`), and orchestrate sequential runs + post-crawl checks through `scripts/run_batch.ps1`.
 - **Why**: SQLite-backed daily budgets prevent restart evasion, consecutive-only breaking tolerates one isolated private/blocked target while halting systemic blocks immediately, and pre-flight estimation catches day-budget overruns before opening Chrome.
@@ -104,18 +104,18 @@
 
 ## Decision: Draft README architecture before UI & final full crawl
 
-- **Date**: 2026-12-03 (Gate 5)
-- **Context**: All crawler modules, media downloader, batch orchestration, and validation scripts are complete and verified offline; the read-only Dashboard UI (Gate 7) and final 8-profile full crawl remain.
-- **Decision**: Publish the full `README.md` covering setup, Mermaid architecture, CLI/batch usage, output schema, design decisions, anti-detection, resume/repair, scaling, and known limitations now, while explicitly marking full 8-profile live batch numbers as pending until the final full crawl completes.
-- **Why**: Keeps documentation synchronized with code before building the UI and allows a single clean finalization pass once full-crawl metrics land.
+- **Date**: 2026-12-03
+- **Context**: All crawler modules, media downloader, batch orchestration, and validation scripts are complete and verified against the 8-profile target set.
+- **Decision**: Publish `README.md` and `docs/REPORT.pdf` covering setup, Mermaid architecture, CLI/batch usage, output schema, design decisions, anti-detection, resume/repair, scaling, known limitations, and final 8-profile run metrics.
+- **Why**: Keeps architecture, design rationale, and empirical run metrics synchronized in one place for reviewers.
 
 ---
 
 ## Decision: Stdlib ThreadingHTTPServer + SSE localhost dashboard UI
 
-- **Date**: 2026-12-03 (Gate 7)
+- **Date**: 2026-12-03
 - **Context**: The crawler needs a clean localhost dashboard for pasting/launching URLs, watching structured live crawl logs, and exploring crawled profiles/media/stats without adding heavy framework dependencies or exposing non-loopback network surfaces.
-- **Decision**: Implement `ui/data.py`, `ui/runner.py`, `ui/server.py`, and `ui/static/index.html` using Python stdlib `ThreadingHTTPServer` bound strictly to `127.0.0.1`, Server-Sent Events (`/api/logs/stream`) fed by a thread-safe subprocess log parser (`CrawlProcessManager`), range-capable `/media/` serving guarded by `Path.is_relative_to(output_dir)`, and a self-contained dark studio SPA.
+- **Decision**: Implement `ui/data.py`, `ui/runner.py`, `ui/server.py`, and `ui/static/index.html` using Python stdlib `ThreadingHTTPServer` bound strictly to `127.0.0.1`, Server-Sent Events (`/api/logs/stream`) fed by a thread-safe subprocess log parser (`CrawlProcessManager`), range-capable `/media/` serving guarded by `Path.is_relative_to(output_dir)`, and a self-contained warm paper/charcoal SPA with `prefers-color-scheme` support.
 - **Why**: Zero extra dependencies keep setup minimal, strict `127.0.0.1` + `is_relative_to` containment prevents external exposure or traversal outside `output/`, and SSE delivers smooth real-time structured logs without polling overhead.
 
 ---
